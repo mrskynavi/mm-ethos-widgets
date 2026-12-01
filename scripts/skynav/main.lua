@@ -1,5 +1,5 @@
 -- @widget  SkyNavigator
--- @version 1.57
+-- @version 1.57.1
 -- SkyNavigator: GPS-Triangle-Navigation fuer Ethos -- Vollbild-Widget mit Tonausgabe.
 --
 -- Die Aufgaben (Dreiecke) kommen aus dem MM Flight Analyzer, Tab "SkyNavigator": Die App schreibt
@@ -43,7 +43,7 @@
 -- scripts/skynav/fluege/ (1 Hz, I-Record SUS, LTSK, C-Records, E-Records PEV/STA/TPC/FIN/STP,
 -- G-Record). Die App holt sie beim naechsten Sync ins Archiv und wertet sie aus.
 
-local VERSION = "1.57"
+local VERSION = "1.57.1"
 local KMH = 3.6
 local G = 9.81
 local STORE_VER = 1
@@ -6021,10 +6021,18 @@ function BAL.PRE.add(B, text, color) B.lines[#B.lines + 1] = {text, color} end
 -- Status eines Blocks: 0 ok, 1 Warnung, 2 Fehler
 function BAL.PRE.st(B, s) if s > B.s then B.s = s end end
 
+-- 1.57.1: geschuetzt aufrufen; ein Fehler steht dann auf der Seite statt einer leeren Seite
 function BAL.PRE.collect(w, now)
-  if w.pcT and now - w.pcT < 1 then return end
+  if w.pcT and now - w.pcT < 1 and now >= w.pcT then return end
   w.pcT = now
+  local ok, err = pcall(BAL.PRE.collect0, w, now)
+  w.pcErr = not ok and tostring(err) or nil
+end
+
+function BAL.PRE.collect0(w, now)
   if C_WHITE == nil then colors() end                 -- Farben werden sonst erst beim ersten Bild gerechnet
+  if not w.tasksT then refreshTasks(w, now, true) end   -- 1.57.1: auch ohne wakeup (Simulator angehalten)
+  if not w.polarT then refreshPolar(w, now, true) end
   local pcAdd, pcState = BAL.PRE.add, BAL.PRE.st
   local out = {}
   local function block(title)
@@ -6186,6 +6194,12 @@ function BAL.PRE.collect(w, now)
 end
 
 function BAL.PRE.paint(w, W, H, top)
+  -- 1.57.1 (Christoph 01.12.2026, Simulator ohne laufenden Log): ohne wakeup blieb die Seite bei "...". Darum
+  -- rechnet das Zeichnen die Zeilen selbst, wenn sie fehlen oder alt sind (Wakeup laeuft nicht).
+  if not w.pc or not w.pcT or os.clock() - w.pcT > 2 or os.clock() < w.pcT then
+    w.pcT = nil
+    BAL.PRE.collect(w, os.clock())
+  end
   local pc = w.pc
   local m = 6
   local th = textH(FONT_S)
@@ -6197,6 +6211,7 @@ function BAL.PRE.paint(w, W, H, top)
   local h1 = drawT(m, y, W * 0.5, head, F_L, hc, "l")
   drawT(W * 0.35, y + (h1 - th) / 2, W * 0.65 - m, "SkyNavigator " .. VERSION .. "   " .. tostring(pc and pc.model or ""), FONT_S, C_WHITE, "r")
   y = y + h1 + 2
+  if w.pcErr then drawT(m, y, W - 2 * m, "Fehler: " .. w.pcErr, FONT_XS, C_RED, "l"); y = y + textH(FONT_XS) + 2 end
   if not pc then return end
   local cols = SMALL and 1 or 2
   local cw = (W - m * (cols + 1)) / cols
