@@ -1,5 +1,5 @@
 -- @widget  SkyNavigator
--- @version 1.57.1
+-- @version 1.57.2
 -- SkyNavigator: GPS-Triangle-Navigation fuer Ethos -- Vollbild-Widget mit Tonausgabe.
 --
 -- Die Aufgaben (Dreiecke) kommen aus dem MM Flight Analyzer, Tab "SkyNavigator": Die App schreibt
@@ -43,7 +43,7 @@
 -- scripts/skynav/fluege/ (1 Hz, I-Record SUS, LTSK, C-Records, E-Records PEV/STA/TPC/FIN/STP,
 -- G-Record). Die App holt sie beim naechsten Sync ins Archiv und wertet sie aus.
 
-local VERSION = "1.57.1"
+local VERSION = "1.57.2"
 local KMH = 3.6
 local G = 9.81
 local STORE_VER = 1
@@ -6106,7 +6106,7 @@ function BAL.PRE.collect0(w, now)
     if not P.path then pcAdd(B, "polaren.lua fehlt", C_RED); pcState(B, 2)
     elseif not P.key then
       pcAdd(B, "kein Eintrag für \"" .. name .. "\"", C_RED); pcState(B, 2)
-      pcAdd(B, "in der Datei: " .. (P.keys ~= "" and P.keys or "nichts"), C_DIM)
+      pcAdd(B, "in der Datei: " .. (P.keys ~= "" and P.keys or "nichts"), C_WHITE)
     else
       local e = P.e or {}
       pcAdd(B, "App: " .. P.key .. (type(e.ver) == "number" and string.format("  Version %d", e.ver) or "") .. (type(e.fix) == "string" and e.fix ~= "" and ("  " .. e.fix) or ""), C_GREEN)
@@ -6143,7 +6143,7 @@ function BAL.PRE.collect0(w, now)
     if K then pcAdd(B, fname .. " wäre da", C_DIM) end
   elseif not K then
     pcAdd(B, "keine Datei für dieses Modell", C_ORANGE); pcState(B, 1)
-    pcAdd(B, "erwartet: tekkal/" .. fname, C_DIM)
+    pcAdd(B, "erwartet: tekkal/" .. fname, C_WHITE)
   else
     pcAdd(B, string.format("Fahrt x%.3f   TEK %+.1f %%  (%.1f s)", K.airK / 1000, K.tekX / 10, K.tekLag / 10), C_WHITE)
     local function st(k, lbl)
@@ -6202,45 +6202,85 @@ function BAL.PRE.paint(w, W, H, top)
   end
   local pc = w.pc
   local m = 6
-  local th = textH(FONT_S)
   local y = top
   local head, hc
   if not pc then head, hc = "...", C_DIM
   elseif pc.worst == 0 then head, hc = "BEREIT", C_GREEN
   else head, hc = string.format("%d %s PRÜFEN", pc.n, pc.n == 1 and "PUNKT" or "PUNKTE"), pc.worst == 2 and C_RED or C_ORANGE end
-  local h1 = drawT(m, y, W * 0.5, head, F_L, hc, "l")
-  drawT(W * 0.35, y + (h1 - th) / 2, W * 0.65 - m, "SkyNavigator " .. VERSION .. "   " .. tostring(pc and pc.model or ""), FONT_S, C_WHITE, "r")
+  -- 1.57.2 (Christoph 01.12.2026, X20S-Simulator 784x316): alles muss ueber der Reiterleiste Platz haben. Stufen:
+  -- Schrift S, sonst XS, sonst XS ohne die grauen Zusatzzeilen; reicht auch das nicht, wird pro Block gekuerzt.
+  local avail = H - y
+  local hf = avail < 330 and FONT_STD or F_L
+  local thS = textH(FONT_S)
+  local h1 = drawT(m, y, W * 0.5, head, hf, hc, "l")
+  drawT(W * 0.35, y + (h1 - thS) / 2, W * 0.65 - m, "SkyNavigator " .. VERSION .. "   " .. tostring(pc and pc.model or ""), FONT_S, C_WHITE, "r")
   y = y + h1 + 2
   if w.pcErr then drawT(m, y, W - 2 * m, "Fehler: " .. w.pcErr, FONT_XS, C_RED, "l"); y = y + textH(FONT_XS) + 2 end
   if not pc then return end
   local cols = SMALL and 1 or 2
   local cw = (W - m * (cols + 1)) / cols
-  -- Zeilen so hoch wie ihr laengster Block, der Rest gleich verteilt
-  local nr, sum = {}, 0
-  for i, B in ipairs(pc.blocks) do
-    local r = (i - 1) // cols + 1
-    nr[r] = math.max(nr[r] or 0, #B.lines + 1)
+  local nb = #pc.blocks
+  local nrows = (nb + cols - 1) // cols
+  local room = H - y - 2
+  local function need(th, dim)
+    local sum = 0
+    for r = 1, nrows do
+      local mx = 0
+      for c = 1, cols do
+        local B = pc.blocks[(r - 1) * cols + c]
+        if B then
+          local n = 1
+          for _, L in ipairs(B.lines) do if dim or L[2] ~= C_DIM then n = n + 1 end end
+          if n > mx then mx = n end
+        end
+      end
+      sum = sum + mx * th + 4
+    end
+    return sum
   end
-  for r = 1, #nr do sum = sum + nr[r] end
-  local extra = math.max(0, (H - y - m) - sum * th - #nr * 6) / #nr
+  local font, dim = FONT_S, true
+  if need(thS, true) > room then
+    font = FONT_XS
+    if need(textH(FONT_XS), true) > room then dim = false end
+  end
+  local th = textH(font)
+  -- Reihen so hoch wie ihr laengster Block, der Rest gleich verteilt, nie ueber room hinaus
   local ry, yy0 = {}, y
-  for r = 1, #nr do ry[r] = yy0; yy0 = yy0 + nr[r] * th + 6 + extra end
-  ry[#nr + 1] = yy0
+  local extra = math.max(0, room - need(th, dim)) / nrows
+  for r = 1, nrows do
+    ry[r] = yy0
+    local mx = 0
+    for c = 1, cols do
+      local B = pc.blocks[(r - 1) * cols + c]
+      if B then
+        local n = 1
+        for _, L in ipairs(B.lines) do if dim or L[2] ~= C_DIM then n = n + 1 end end
+        if n > mx then mx = n end
+      end
+    end
+    yy0 = math.min(yy0 + mx * th + 4 + extra, y + room)
+  end
+  ry[nrows + 1] = y + room
   local SC = {C_GREEN, C_ORANGE, C_RED}
   for i, B in ipairs(pc.blocks) do
     local c = (i - 1) % cols
     local r = (i - 1) // cols + 1
-    local x0, y0, bh = m + c * (cw + m), ry[r], ry[r + 1] - ry[r]
-    DRW.color(C_GRID)
-    rect(x0, y0, cw, 1)
-    DRW.color(SC[B.s + 1])
-    rect(x0, y0 + 3, 5, th)
-    drawT(x0 + 10, y0 + 3, cw - 10, B.title, FONT_S, SC[B.s + 1], "l")
-    local yy = y0 + 3 + th
-    for _, L in ipairs(B.lines) do
-      if yy + th > y0 + bh then break end
-      drawT(x0 + 10, yy, cw - 10, L[1], FONT_S, L[2], "l")
-      yy = yy + th
+    local x0, y0 = m + c * (cw + m), ry[r]
+    local yEnd = math.min(ry[r + 1], y + room)
+    if y0 + th <= yEnd then
+      DRW.color(C_GRID)
+      rect(x0, y0, cw, 1)
+      DRW.color(SC[B.s + 1])
+      rect(x0, y0 + 2, 5, th)
+      drawT(x0 + 10, y0 + 2, cw - 10, B.title, font, SC[B.s + 1], "l")
+      local yy = y0 + 2 + th
+      for _, L in ipairs(B.lines) do
+        if dim or L[2] ~= C_DIM then
+          if yy + th > yEnd then break end
+          drawT(x0 + 10, yy, cw - 10, L[1], font, L[2], "l")
+          yy = yy + th
+        end
+      end
     end
   end
 end
