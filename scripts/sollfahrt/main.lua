@@ -1,5 +1,5 @@
 -- @widget  Sollfahrt
--- @version 1.7
+-- @version 1.8
 -- Sollfahrt (MacCready Speed-to-Fly) fuer Ethos -- Vollbild-Widget mit Tonausgabe.
 --
 -- Das Widget arbeitet nur zusammen mit dem MM Flight Analyzer: Die App schreibt die Polaren
@@ -188,8 +188,11 @@ end
 
 -- Liest die Polaren-Datei der App. Liefert Tabelle {Modellname = {a,b,c,vMin,vMax}} oder nil.
 local polarPaths = POLAR_PATHS
-local function loadPolarFile()
-  for _, path in ipairs(polarPaths) do
+-- 1.8 (Christoph 01.12.2026): Messung des Widgets Polarflug (eigene Datei) und Wahl pro Modell, wie SkyNavigator
+local FLUG_PATHS = {"/scripts/maccready/polaren_flug.lua", "scripts/maccready/polaren_flug.lua", "../maccready/polaren_flug.lua"}
+local WAHL_PATHS = {"/scripts/maccready/polarwahl.lua", "scripts/maccready/polarwahl.lua", "../maccready/polarwahl.lua"}
+local function loadPolarFile(paths)
+  for _, path in ipairs(paths or polarPaths) do
     local chunk
     if loadfile then
       local ok, c = pcall(loadfile, path, "t", {})
@@ -737,9 +740,26 @@ local function refreshPolarFile(w, now, force)
   if all and name then
     w.fileEntry, w.fileKey = findPolarEntry(all, name)
   end
-  local sig = "-"
+  -- 1.8: Wahl pro Modell (polarwahl.lua, "flug" = Messung Polarflug); Leergewicht bleibt aus der App
+  local fl = loadPolarFile(FLUG_PATHS)
+  w.flugEntry = fl and name and findPolarEntry(fl, name) or nil
+  w.polSel, w.polUsed = "app", "app"
+  local wahl = loadPolarFile(WAHL_PATHS)
+  if wahl and name then
+    local function norm(x) return (tostring(x):lower():gsub("^%s+", ""):gsub("%s+$", "")) end
+    for k, v in pairs(wahl) do if type(k) == "string" and norm(k) == norm(name) and v == "flug" then w.polSel = "flug" end end
+  end
+  if w.polSel == "flug" and w.flugEntry then
+    local c = {}
+    for k, v in pairs(w.flugEntry) do c[k] = v end
+    c.mass = w.fileEntry and w.fileEntry.mass or c.mass
+    c.ver, c.fix = nil, nil
+    w.fileEntry, w.polUsed = c, "flug"
+    w.fileKey = w.fileKey or name
+  end
+  local sig = w.polUsed
   local e = w.fileEntry
-  if e then sig = string.format("%s,%s,%s,%s,%s,%s", tostring(e.a), tostring(e.b), tostring(e.c), tostring(e.vMin), tostring(e.vMax), tostring(e.ver)) end
+  if e then sig = sig .. string.format("%s,%s,%s,%s,%s,%s", tostring(e.a), tostring(e.b), tostring(e.c), tostring(e.vMin), tostring(e.vMax), tostring(e.ver)) end
   w.fileSig = sig
 end
 
@@ -768,6 +788,8 @@ local function polarStatus(w)
       local y, m, d = tostring(e.fix or ""):match("^(%d+)-(%d+)-(%d+)$")
       if d then extra = extra .. " · " .. d .. "." .. m .. "." end
     end
+    if w.polUsed == "flug" then extra = " · Messung Polarflug" .. (type(w.fileEntry.at) == "string" and (" " .. w.fileEntry.at) or "")
+    elseif w.polSel == "flug" then extra = extra .. " · Messung fehlt" end
     return "vorhanden: " .. tostring(w.fileKey or name) .. extra, true
   end
   return "FEHLT fuer '" .. name .. "' (" .. tostring(w.polarNote or "?") .. ")", false
@@ -1353,6 +1375,33 @@ local function configure(w)
   local text, ok = polarStatus(w)
   local line = form.addLine("Polare")
   form.addStaticText(line, form.getFieldSlots(line)[0], text)
+  -- 1.8: App-Polare oder Messung Polarflug, pro Modell (gleiche Wahl wie im SkyNavigator)
+  line = form.addLine("Polare verwenden")
+  form.addChoiceField(line, nil, {{"App (polaren.lua)", 0}, {"Polarflug-Messung" .. (w.flugEntry and "" or " - fehlt"), 1}},
+    function() return w.polSel == "flug" and 1 or 0 end,
+    function(v)
+      local name = currentModelName()
+      if not name then return end
+      local t, path = loadPolarFile(WAHL_PATHS)
+      t = t or {}
+      local function norm(x) return (tostring(x):lower():gsub("^%s+", ""):gsub("%s+$", "")) end
+      local drop = {}
+      for k in pairs(t) do if type(k) == "string" and norm(k) == norm(name) then drop[#drop + 1] = k end end
+      for _, k in ipairs(drop) do t[k] = nil end
+      t[name] = v == 1 and "flug" or "app"
+      local keys = {}
+      for k, x in pairs(t) do if type(k) == "string" and (x == "flug" or x == "app") then keys[#keys + 1] = k end end
+      table.sort(keys)
+      local out = {"-- Welche Polare pro Modell gilt: \"app\" = polaren.lua (MM Flight Analyzer), \"flug\" = polaren_flug.lua (Widget Polarflug)\n-- Gesetzt in der Konfiguration von SkyNavigator oder Sollfahrt.\nreturn {\n"}
+      for _, k in ipairs(keys) do out[#out + 1] = string.format("  [%q] = %q,\n", k, t[k]) end
+      out[#out + 1] = "}\n"
+      for _, pth in ipairs(path and {path} or WAHL_PATHS) do
+        local okO, f = pcall(io.open, pth, "w")
+        if okO and f then pcall(f.write, f, table.concat(out)); pcall(f.close, f); break end
+      end
+      refreshPolarFile(w, os.clock(), true)
+      rebuildPolar(w)
+    end)
   if not ok then
     line = form.addLine("Hinweis")
     form.addStaticText(line, form.getFieldSlots(line)[0], "MM Flight Analyzer: Polare erstellen und auf den Sender schreiben")

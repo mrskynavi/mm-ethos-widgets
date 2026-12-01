@@ -1,5 +1,5 @@
 -- @widget  SkyNavigator
--- @version 1.56
+-- @version 1.57
 -- SkyNavigator: GPS-Triangle-Navigation fuer Ethos -- Vollbild-Widget mit Tonausgabe.
 --
 -- Die Aufgaben (Dreiecke) kommen aus dem MM Flight Analyzer, Tab "SkyNavigator": Die App schreibt
@@ -43,7 +43,7 @@
 -- scripts/skynav/fluege/ (1 Hz, I-Record SUS, LTSK, C-Records, E-Records PEV/STA/TPC/FIN/STP,
 -- G-Record). Die App holt sie beim naechsten Sync ins Archiv und wertet sie aus.
 
-local VERSION = "1.56"
+local VERSION = "1.57"
 local KMH = 3.6
 local G = 9.81
 local STORE_VER = 1
@@ -1429,6 +1429,43 @@ function BAL.polar(w)
   w.polar = e and polarFromAbc(e.a, e.b, e.c, e.vMin, e.vMax, fac, w.bugs / 100) or nil
 end
 
+-- 1.57 Polare waehlen (Christoph 01.12.2026): App-Polare (polaren.lua, schreibt die App bei jedem Anschliessen
+-- neu) oder Messung des Widgets Polarflug (polaren_flug.lua). Die Wahl gilt pro Modell und steht in
+-- polarwahl.lua ({["Modell"] = "flug"}; ohne Eintrag gilt die App), Sollfahrt liest dieselbe Wahl. Das
+-- Leergewicht (mass) kommt immer aus dem Eintrag der App.
+BAL.POL = {
+  FLUG = {"/scripts/maccready/polaren_flug.lua", "scripts/maccready/polaren_flug.lua", "../maccready/polaren_flug.lua"},
+  WAHL = {"/scripts/maccready/polarwahl.lua", "scripts/maccready/polarwahl.lua", "../maccready/polarwahl.lua"},
+}
+function BAL.POL.norm(x) return (tostring(x):lower():gsub("^%s+", ""):gsub("%s+$", "")) end
+function BAL.POL.sel(name)
+  local t = loadLuaTable(BAL.POL.WAHL)
+  if type(t) ~= "table" or not name then return "app" end
+  local want = BAL.POL.norm(name)
+  for k, x in pairs(t) do
+    if type(k) == "string" and BAL.POL.norm(k) == want then return x == "flug" and "flug" or "app" end
+  end
+  return "app"
+end
+function BAL.POL.setSel(name, v)
+  if not name then return false end
+  local t, path = loadLuaTable(BAL.POL.WAHL)
+  t = type(t) == "table" and t or {}
+  local want, drop = BAL.POL.norm(name), {}
+  for k in pairs(t) do if type(k) == "string" and BAL.POL.norm(k) == want then drop[#drop + 1] = k end end
+  for _, k in ipairs(drop) do t[k] = nil end
+  t[name] = (v == "flug") and "flug" or "app"
+  local keys = {}
+  for k, x in pairs(t) do if type(k) == "string" and (x == "flug" or x == "app") then keys[#keys + 1] = k end end
+  table.sort(keys)
+  local out = {"-- Welche Polare pro Modell gilt: \"app\" = polaren.lua (MM Flight Analyzer), \"flug\" = polaren_flug.lua (Widget Polarflug)\n-- Gesetzt in der Konfiguration von SkyNavigator oder Sollfahrt.\nreturn {\n"}
+  for _, k in ipairs(keys) do out[#out + 1] = string.format("  [%q] = %q,\n", k, t[k]) end
+  out[#out + 1] = "}\n"
+  local paths = path and {path} or BAL.POL.WAHL
+  for _, pth in ipairs(paths) do if writeFile(pth, "w", table.concat(out)) then return true end end
+  return false
+end
+
 local function refreshPolar(w, now, force)
   local name = currentModelName()
   if name ~= w.modelName or not w.radii then w.modelName = name; loadRadii(w) end
@@ -1440,6 +1477,22 @@ local function refreshPolar(w, now, force)
   w.polarModel, w.polarT = name, now
   local all = loadLuaTable(POLAR_PATHS)
   local e = all and findByName(all, name or "")
+  w.polApp = e
+  -- 1.57 Wahl und Messung nur am Boden oder beim Modellwechsel neu lesen (im Flug kostet jede Datei)
+  if not w.flying or force or w.polSelModel ~= name then
+    w.polSelModel = name
+    w.polSel = BAL.POL.sel(name)
+    local fl = loadLuaTable(BAL.POL.FLUG)
+    w.polFlug = fl and findByName(fl, name or "") or nil
+  end
+  local ef = w.polFlug
+  w.polUsed = "app"
+  if w.polSel == "flug" and type(ef) == "table" then
+    local c = {}
+    for k, v in pairs(ef) do c[k] = v end
+    c.mass = e and e.mass or c.mass
+    e, w.polUsed = c, "flug"
+  end
   w.polarE = e
   BAL.polar(w)
 end
@@ -6026,18 +6079,34 @@ function BAL.PRE.collect(w, now)
       pcAdd(B, "kein Startfenster", C_ORANGE); pcState(B, 1)
     end
   end
-  -- Polare
+  -- Polare (1.57: App oder Polarflug-Messung, Wahl pro Modell in der Konfiguration)
   B = block("POLARE")
   local P = BAL.PRE.polarFile(w, now)
   local p = w.polar
-  if not P.path then pcAdd(B, "polaren.lua fehlt", C_RED); pcState(B, 2)
-  elseif not P.key then
-    pcAdd(B, "kein Eintrag für \"" .. name .. "\"", C_RED); pcState(B, 2)
-    pcAdd(B, "in der Datei: " .. (P.keys ~= "" and P.keys or "nichts"), C_DIM)
-  elseif not p then pcAdd(B, "Eintrag " .. P.key .. " unbrauchbar", C_RED); pcState(B, 2)
+  local ef = w.polFlug
+  local fdate = ""
+  if ef then
+    local y, mo, d = tostring(ef.at or ""):match("^(%d+)-(%d+)-(%d+)$")
+    fdate = (d and (d .. "." .. mo .. ". ") or "") .. (type(ef.n) == "number" and string.format("(%d Pkt)", ef.n) or "")
+  end
+  if w.polUsed == "flug" then
+    pcAdd(B, "Polarflug-Messung " .. fdate, C_GREEN)
+  elseif w.polSel == "flug" then
+    pcAdd(B, "Messung gewählt, fehlt: App gilt", C_RED); pcState(B, 2)
+  end
+  if w.polUsed ~= "flug" then
+    if not P.path then pcAdd(B, "polaren.lua fehlt", C_RED); pcState(B, 2)
+    elseif not P.key then
+      pcAdd(B, "kein Eintrag für \"" .. name .. "\"", C_RED); pcState(B, 2)
+      pcAdd(B, "in der Datei: " .. (P.keys ~= "" and P.keys or "nichts"), C_DIM)
+    else
+      local e = P.e or {}
+      pcAdd(B, "App: " .. P.key .. (type(e.ver) == "number" and string.format("  Version %d", e.ver) or "") .. (type(e.fix) == "string" and e.fix ~= "" and ("  " .. e.fix) or ""), C_GREEN)
+    end
+  end
+  if not p then
+    if P.key or w.polUsed == "flug" then pcAdd(B, "Polare unbrauchbar", C_RED); pcState(B, 2) end
   else
-    local e = P.e or {}
-    pcAdd(B, P.key .. (type(e.ver) == "number" and string.format("  Version %d", e.ver) or "") .. (type(e.fix) == "string" and e.fix ~= "" and ("  " .. e.fix) or ""), C_GREEN)
     -- geringstes Sinken und beste Gleitzahl (fuer das aktuelle Gewicht)
     local vs = clamp(p.vms, p.vmin, p.vmax)
     local vb = clamp(math.sqrt(p.C / p.A), p.vmin, p.vmax)
@@ -6054,10 +6123,8 @@ function BAL.PRE.collect(w, now)
       pcAdd(B, string.format("ohne Leergewicht, Gewicht %d %%", w.ballast or 100), C_DIM)
     end
   end
-  if P.who then
-    local pf = P.pfKey and P.key and P.pfKey == P.key
-    pcAdd(B, "Datei: " .. (pf and "Polarflug-Messung" or P.who) .. ((w.bugs or 0) > 0 and string.format("  Mücken +%d %%", w.bugs) or ""), C_DIM)
-  end
+  if w.polUsed ~= "flug" and ef then pcAdd(B, "Messung " .. fdate .. " da, nicht gewählt", C_DIM)
+  elseif P.who then pcAdd(B, "App-Datei: " .. P.who .. ((w.bugs or 0) > 0 and string.format("  Mücken +%d %%", w.bugs) or ""), C_DIM) end
   -- Korrekturen (TEK-Kalibrierung)
   B = block("KORREKTUR")
   local K = w.korrV
@@ -6283,6 +6350,14 @@ local function configure(w)
     form.addChoiceField(l, nil, ch, function() return clamp(w.taskIdx, 0, #w.tasks) end, function(v)
       w.taskIdx = v; w.taskSig = nil; refreshTasks(w, os.clock(), true) end)
   end
+  -- 1.57 Polare pro Modell: App oder Messung Polarflug (polarwahl.lua)
+  refreshPolar(w, os.clock(), true)
+  l = form.addLine("Polare")
+  local pch = {{"App (polaren.lua)" .. (w.polApp and "" or " - fehlt"), 0}, {"Polarflug-Messung" .. (w.polFlug and (type(w.polFlug.at) == "string" and (" " .. w.polFlug.at) or "") or " - fehlt"), 1}}
+  form.addChoiceField(l, nil, pch, function() return w.polSel == "flug" and 1 or 0 end, function(v)
+    BAL.POL.setSel(currentModelName(), v == 1 and "flug" or "app")
+    w.polSelModel, w.pcPol = nil, nil
+    refreshPolar(w, os.clock(), true) end)
   -- Sensoren: Geraete waehlen, das Widget sucht die Quellen selbst (BAL.SN)
   if not w.man then BAL.SN.load(w) else BAL.SN.resolveAll(w) end
   local function rebuild()
@@ -6503,6 +6578,6 @@ M._test = {
   crossTrack = crossTrack, slotEpoch = slotEpoch, igcLat = igcLat, igcLon = igcLon, create = create, assess = assess,
   scoreOf = scoreOf, startCalc = startCalc, rz = RZ, angDiff = angDiff, bearingOf = bearingOf, toLocal = toLocal,
   slotWindow = slotWindow, refreshTasks = refreshTasks, rctLines = rctLines,
-  voInfo = BAL.VO.info, tmInfo = BAL.TM.info,
+  voInfo = BAL.VO.info, tmInfo = BAL.TM.info, polSel = BAL.POL.sel, polSetSel = BAL.POL.setSel,
 }
 return M

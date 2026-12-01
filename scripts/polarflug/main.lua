@@ -1,5 +1,5 @@
 -- @widget  Polarflug
--- @version 1.6
+-- @version 1.7
 -- Polarflug fuer Ethos -- Vollbild-Widget, hilft beim Erfliegen der Polare.
 --
 -- Anzeige 1 (Balken): ein Balken pro Geschwindigkeitsbereich (Standard 20-30, 30-40 ... km/h).
@@ -11,10 +11,12 @@
 --   Geradeausflug in einen anderen Bereich, wird er angesagt (nach 2 s, gegen Phygoide).
 -- Anzeige 2 (Polare): Knopf oben rechts. Physikalische Polare Sinken = A*v^3 + B/v wie im Tab
 --   Polare des MM Flight Analyzers, mit allen Messpunkten, Klassen-Medianen und der aktuellen TAS.
---   Violett: die Polare aus scripts/maccready/polaren.lua. Knopf "-> polaren.lua" (zweimal tippen)
---   aktualisiert dort den Eintrag dieses Modells (alte Datei: polaren_alt.lua): im erflogenen
---   Bereich gilt die Messung, ausserhalb bleibt die alte Polare ("Bereich ergaenzen"). Uebrige Felder
---   des Eintrags (mass = Leergewicht, ver, fix) und alle anderen Modelle bleiben unveraendert.
+--   Violett: die bisherige Polare (letzte Messung aus polaren_flug.lua, sonst die der App aus polaren.lua).
+--   Knopf "SPEICHERN" (zweimal tippen) schreibt die Messung als Eintrag dieses Modells in
+--   scripts/maccready/polaren_flug.lua (alte Datei: polaren_flug_alt.lua): im erflogenen Bereich gilt die
+--   Messung, ausserhalb bleibt die bisherige Polare ("Bereich ergaenzen"). 1.7 (Christoph 01.12.2026):
+--   polaren.lua gehoert der App, die sie bei jedem Anschliessen neu schreibt; darum eine eigene Datei. Ob die
+--   App-Polare oder die Messung gilt, waehlt man pro Modell in SkyNavigator oder Sollfahrt (polarwahl.lua).
 --
 -- Messpunkt (gleiche Filter wie der Tab Polare der App): eine Sekunde Gleitflug,
 --   Motor aus und 15 s danach, geradeaus (Kurs aendert unter 8 Grad/s), Fahrt aendert unter
@@ -807,7 +809,7 @@ local function announceStep(w, now, kmh)
   end
 end
 
--- ---------------------------------------------------------------- Polare in polaren.lua uebernehmen
+-- ---------------------------------------------------------------- Messung speichern (polaren_flug.lua, 1.7)
 -- Knopf in der Polaren-Ansicht: die gemessene Kurve ersetzt den Eintrag dieses Modells in
 -- scripts/maccready/polaren.lua (dieselbe Datei, die der MM Flight Analyzer schreibt und das
 -- Sollfahrt-Widget liest). Format wie in der App: Vario = a*v^2 + b*v + c (m/s, Sinken negativ),
@@ -818,6 +820,12 @@ local POLAR_PATHS = {
   "/scripts/maccready/polaren.lua",
   "scripts/maccready/polaren.lua",
   "../maccready/polaren.lua",
+}
+-- 1.7: Messungen in eigener Datei (die App schreibt polaren.lua bei jedem Anschliessen neu)
+local FLUG_PATHS = {
+  "/scripts/maccready/polaren_flug.lua",
+  "scripts/maccready/polaren_flug.lua",
+  "../maccready/polaren_flug.lua",
 }
 
 local function readText(path)
@@ -839,9 +847,9 @@ local function writeText(path, text)
   return nil
 end
 
--- Liest polaren.lua. Liefert Tabelle, Pfad, Text (Tabelle leer, wenn die Datei fehlt).
-local function loadPolarFile()
-  for _, path in ipairs(POLAR_PATHS) do
+-- Liest polaren.lua (bzw. paths). Liefert Tabelle, Pfad, Text (Tabelle leer, wenn die Datei fehlt).
+local function loadPolarFile(paths)
+  for _, path in ipairs(paths or POLAR_PATHS) do
     local text = readText(path)
     if text and load then
       local okL, chunk = pcall(load, text, "polaren", "t", {})
@@ -869,8 +877,14 @@ end
 local function refreshStored(w, now)
   if w.storedT and now - w.storedT < 30 and w.storedModel == w.modelName then return end
   w.storedT, w.storedModel = now, w.modelName
-  local all = loadPolarFile()
+  -- 1.7: bisherige Messung dieses Modells, sonst die Polare der App
+  local all = loadPolarFile(FLUG_PATHS)
   local key = findKey(all, w.modelName)
+  w.storedFlug = key ~= nil
+  if not key then
+    all = loadPolarFile()
+    key = findKey(all, w.modelName)
+  end
   local e = key and all[key]
   w.stored = nil
   if e and type(e.a) == "number" and type(e.b) == "number" and type(e.c) == "number" then
@@ -989,28 +1003,35 @@ local function writeMeasuredPolar(w)
   if not f or #bs < 3 then return nil, "keine Kurve" end
   local name = w.modelName
   if type(name) ~= "string" or name == "" then return nil, "Modellname fehlt" end
-  local all, path, oldText = loadPolarFile()
-  path = path or POLAR_PATHS[1]
+  local all, path, oldText = loadPolarFile(FLUG_PATHS)
+  if not path then
+    local _, appPath = loadPolarFile()
+    path = appPath and appPath:gsub("polaren%.lua$", "polaren_flug.lua") or FLUG_PATHS[1]
+  end
   local key = findKey(all, name) or name
-  local p = newPolar(f, bs, oldFromEntry(all[key]))
+  -- ausserhalb des erflogenen Bereichs: die bisherige Messung, sonst die Polare der App
+  local base = all[key]
+  if not base then local app = loadPolarFile(); local k2 = findKey(app, name); base = k2 and app[k2] end
+  local p = newPolar(f, bs, oldFromEntry(base))
   if not p then return nil, "Parabel nicht moeglich" end
-  -- Nur die Polare ersetzen; uebrige Felder des Eintrags (mass = Leergewicht, ver, fix ...) bleiben.
   local e = type(all[key]) == "table" and all[key] or {}
   e.a, e.b, e.c, e.vMin, e.vMax = -p.a, -p.b, -p.c, p.lo, p.hi
+  e.n = #w.pv
+  if os and os.date then local okD, d = pcall(os.date, "%Y-%m-%d"); if okD and type(d) == "string" then e.at = d end end
   all[key] = e
   if oldText then
-    local backup = path:gsub("polaren%.lua$", "polaren_alt.lua")
-    writeText(backup, oldText)
+    local backup = path:gsub("polaren_flug%.lua$", "polaren_flug_alt.lua")
+    if backup ~= path then writeText(backup, oldText) end
   end
   local keys = {}
   for k, e in pairs(all) do if type(k) == "string" and type(e) == "table" then keys[#keys + 1] = k end end
   table.sort(keys)
   local out = {
-    "-- MM Flight Analyzer: Polaren fuer das MacCready-Widget",
-    "-- Vario (m/s, Sinken negativ) = a*v^2 + b*v + c, v in m/s; vMin/vMax = gueltiger Bereich in m/s",
+    "-- Widget Polarflug: gemessene Polaren pro Modell (die App schreibt diese Datei nicht)",
+    "-- Vario (m/s, Sinken negativ) = a*v^2 + b*v + c, v in m/s; vMin/vMax = gueltiger Bereich in m/s; n = Messpunkte, at = Datum",
     string.format("-- %s: Widget Polarflug, %d Messpunkte fuer %.0f-%.0f km/h%s", key, #w.pv, p.mlo * KMH, p.mhi * KMH,
-      p.merged and ", ausserhalb alte Polare" or ""),
-    "-- Wird von der App ueberschrieben, wenn sie die Polaren auf den Sender schreibt.",
+      p.merged and ", ausserhalb bisherige Polare" or ""),
+    "-- Welche Polare gilt (App oder Messung), steht pro Modell in polarwahl.lua (Konfiguration SkyNavigator/Sollfahrt).",
     "return {",
   }
   for _, k in ipairs(keys) do
@@ -1020,7 +1041,7 @@ local function writeMeasuredPolar(w)
   local err = writeText(path, table.concat(out, "\n") .. "\n")
   if err then return nil, err end
   w.storedT = nil
-  return string.format("polaren.lua: %s neu (%.0f-%.0f km/h%s)", key, p.lo * KMH, p.hi * KMH, p.merged and ", ergaenzt" or "")
+  return string.format("Messung %s gespeichert (%.0f-%.0f km/h%s)", key, p.lo * KMH, p.hi * KMH, p.merged and ", ergaenzt" or "")
 end
 
 -- ---------------------------------------------------------------- Sensor-Geraet (1.6, wie SkyNavigator)
@@ -1390,7 +1411,7 @@ local function paintHead(w, W, now)
     local ask = w.saveAsk and now - w.saveAsk < 4
     lcd.color(ask and C.ORANGE or rgb(60, 60, 60))
     lcd.drawFilledRectangle(sb.x, sb.y, sb.w, sb.h)
-    drawT(sb.x, sb.y + math.floor((sb.h - textHeight(FONT_XS)) / 2), sb.w, ask and "SICHER?" or "-> polaren.lua",
+    drawT(sb.x, sb.y + math.floor((sb.h - textHeight(FONT_XS)) / 2), sb.w, ask and "SICHER?" or "SPEICHERN",
       FONT_XS, ask and C.BG or (ready and WHITE or C.DIM), "c")
   end
   local st, sc = (w.reason or "keine Daten"), C.DIM
@@ -1554,7 +1575,7 @@ local function paintPolar(w, W, top, bot)
   end
   -- Legende
   local ly = py0 + 2
-  if sp then drawT(px0 + 4, ly, 200, "alt: polaren.lua", FONT_XS, C.OLD, "l"); ly = ly + xsH end
+  if sp then drawT(px0 + 4, ly, 200, w.storedFlug and "alt: letzte Messung" or "alt: App-Polare", FONT_XS, C.OLD, "l"); ly = ly + xsH end
   if np then drawT(px0 + 4, ly, 300, np.merged and "neu: Messung + alte ausserhalb" or "neu: wuerde geschrieben", FONT_XS, C.NEW, "l") end
   -- Klassen-Mediane
   lcd.color(WHITE)
@@ -1638,7 +1659,7 @@ local function event(w, category, value, x, y)
       elseif w.saveAsk and now - w.saveAsk < 4 then
         w.saveAsk = nil
         local msg, err = writeMeasuredPolar(w)
-        w.saveMsg, w.saveMsgErr, w.saveMsgT = msg or ("polaren.lua: " .. tostring(err)), msg == nil, now
+        w.saveMsg, w.saveMsgErr, w.saveMsgT = msg or ("Speichern: " .. tostring(err)), msg == nil, now
       else
         w.saveAsk = now
       end
