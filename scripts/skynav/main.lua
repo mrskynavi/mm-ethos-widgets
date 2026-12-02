@@ -1,5 +1,5 @@
 -- @widget  SkyNavigator
--- @version 1.57.3
+-- @version 1.58
 -- SkyNavigator: GPS-Triangle-Navigation fuer Ethos -- Vollbild-Widget mit Tonausgabe.
 --
 -- Die Aufgaben (Dreiecke) kommen aus dem MM Flight Analyzer, Tab "SkyNavigator": Die App schreibt
@@ -43,7 +43,7 @@
 -- scripts/skynav/fluege/ (1 Hz, I-Record SUS, LTSK, C-Records, E-Records PEV/STA/TPC/FIN/STP,
 -- G-Record). Die App holt sie beim naechsten Sync ins Archiv und wertet sie aus.
 
-local VERSION = "1.57.3"
+local VERSION = "1.58"
 local KMH = 3.6
 local G = 9.81
 local STORE_VER = 1
@@ -6624,6 +6624,15 @@ local function init()
   })
   if system.registerSource then
     system.registerSource({key = "SNVario", name = "SkyNav Vario", init = BAL.VO.init, wakeup = BAL.VO.wakeup})
+  end
+  -- 1.58: Ab Ethos 26.2 gibt es system.registerSensor (FrSky-Beispiel lua/examples/custom-sensor). Es legt keinen
+  -- Sensor an und liefert keinen Wert, sondern beschreibt nur, wie Ethos eine AppID auslegt (Name, Einheit,
+  -- Dezimalen, Bereich). Darum bleibt der Weg von 1.31..1.51 (model.createSensor, value() in 0.01 m/s) unveraendert;
+  -- die Beschreibung sorgt nur dafuer, dass Ethos 26.2 den Sensor mit AppID 0x5FF0 von sich aus als m/s mit 2
+  -- Dezimalen kennt. Unter Ethos 1.6.8 (Christophs Sender) fehlt die Funktion, dort aendert sich nichts.
+  if system.registerSensor then
+    pcall(system.registerSensor, {appIdStart = BAL.VO.APPID, name = "SkyNav Vario",
+      unit = UNIT_METER_PER_SECOND, decimals = 2, min = -20, max = 20})
   end
 end
 
