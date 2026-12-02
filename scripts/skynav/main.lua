@@ -1,5 +1,5 @@
 -- @widget  SkyNavigator
--- @version 1.57.2
+-- @version 1.57.3
 -- SkyNavigator: GPS-Triangle-Navigation fuer Ethos -- Vollbild-Widget mit Tonausgabe.
 --
 -- Die Aufgaben (Dreiecke) kommen aus dem MM Flight Analyzer, Tab "SkyNavigator": Die App schreibt
@@ -43,7 +43,7 @@
 -- scripts/skynav/fluege/ (1 Hz, I-Record SUS, LTSK, C-Records, E-Records PEV/STA/TPC/FIN/STP,
 -- G-Record). Die App holt sie beim naechsten Sync ins Archiv und wertet sie aus.
 
-local VERSION = "1.57.2"
+local VERSION = "1.57.3"
 local KMH = 3.6
 local G = 9.81
 local STORE_VER = 1
@@ -1645,7 +1645,7 @@ BAL.SN = {
     crsSrc   = {dev = "frgps", lbl = "Kurs",     ids = {0x0840}, names = {"GPS-Kurs", "GPS Course", "Hdg"}},  -- 1.40: nicht beim SM-Logger
     relAlt   = {dev = "baro",  lbl = "Höhe",     ids = {0x0100}, names = {"Altitude", "Flughöhe", "Höhe"}},
     vario    = {dev = "baro",  lbl = "Vario",    ids = {0x0110}, names = {"Steigr. Vario", "VSpeed", "Vario"}, korr = "TEK korr."},
-    airSrc   = {dev = "sm",    lbl = "Fahrt",    ids = {0x0A00}, names = {"Airspeed", "ASpd"}, korr = "Fahrt korr."},
+    airSrc   = {dev = "sm",    lbl = "Fahrt",    ids = {0x0A00}, names = {"Airspeed", "ASpd", "Fluggeschw.", "Fluggeschwindigkeit", "Air Speed"}, korr = "Fahrt korr."},
     bankSrc  = {dev = "stabi", lbl = "Querlage", names = {"R.Winkel", "R.Angle", "Roll", "Rollwinkel"}},
     pitchSrc = {dev = "stabi", lbl = "Nick",     names = {"P.Winkel", "P.Angle", "Pitch", "Nickwinkel"}},
     accZSrc  = {dev = "acc",   lbl = "AccZ",     ids = {0x0720}, names = {"AccZ", "Acc Z"}},

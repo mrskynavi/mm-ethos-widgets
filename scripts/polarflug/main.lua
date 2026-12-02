@@ -1,5 +1,5 @@
 -- @widget  Polarflug
--- @version 1.7
+-- @version 1.7.1
 -- Polarflug fuer Ethos -- Vollbild-Widget, hilft beim Erfliegen der Polare.
 --
 -- Anzeige 1 (Balken): ein Balken pro Geschwindigkeitsbereich (Standard 20-30, 30-40 ... km/h).
@@ -1062,7 +1062,7 @@ local SN = {
     gpsAlt = {dev = "gps",   lbl = "GPS-Hoehe", ids = {0x0820}, names = {"GAlt", "GPS-H\195\182he", "GPS Alt"}},
     vario  = {dev = "baro",  lbl = "Vario",    ids = {0x0110}, names = {"Steigr. Vario", "VSpeed", "Vario"},
               korr = 0x5FF1, kname = "TEK korr."},
-    airSrc = {dev = "sm",    lbl = "Fahrt",    ids = {0x0A00}, names = {"Airspeed", "ASpd"},
+    airSrc = {dev = "sm",    lbl = "Fahrt",    ids = {0x0A00}, names = {"Airspeed", "ASpd", "Fluggeschw.", "Fluggeschwindigkeit", "Air Speed"},
               korr = 0x5FF2, kname = "Fahrt korr."},
     crsSrc = {dev = "frgps", lbl = "Kurs",     ids = {0x0840}, names = {"GPS-Kurs", "GPS Course", "Hdg"}},  -- SM: Kurs aus Position
     satSrc = {dev = "gps",   lbl = "Sats",     ids = {0x0860}, names = {"Satelliten", "Sats", "GPS Sats"}},

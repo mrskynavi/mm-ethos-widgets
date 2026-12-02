@@ -1,5 +1,5 @@
 -- @widget  TEK-Kalibrierung
--- @version 1.7.3
+-- @version 1.7.4
 -- TEK-Kalibrierung fuer Ethos -- Vollbild-Widget fuer den SM GPS-Logger 3 (Airspeed ueber die TEK-Duese).
 -- Bestimmt in einem Flug:
 --   1. den Airspeed-Faktor des Loggers (Einstellung 80..120 %) gegen das GPS, der Wind wird dabei
@@ -529,7 +529,7 @@ end
 -- (gespeichert), w[k] die wirksamen Quellen, mit denen die Messung rechnet.
 local DEV_KEYS = {"air", "vario", "gpsSpd", "gps", "alt"}
 local DEV_ROLE = {
-  air    = {lbl = "Airspeed",    ids = {0x0A00}, names = {"Airspeed", "ASpd"}},
+  air    = {lbl = "Airspeed",    ids = {0x0A00}, names = {"Airspeed", "ASpd", "Fluggeschw.", "Fluggeschwindigkeit", "Air Speed"}},
   vario  = {lbl = "Vario",       ids = {0x0110}, desc = true, names = {"Steigr. Vario", "VSpeed", "Vario"}},
   gpsSpd = {lbl = "GPS-Geschw.", ids = {0x0830}, names = {"GPS-Geschw.", "GSpd", "GPS Speed"}},
   gps    = {lbl = "GPS",         ids = {0x0800}, names = {"GPS"}},
