@@ -1,5 +1,5 @@
 -- @widget  TEK-Kalibrierung
--- @version 1.8
+-- @version 1.9
 -- TEK-Kalibrierung fuer Ethos -- Vollbild-Widget fuer den SM GPS-Logger 3 (Airspeed ueber die TEK-Duese).
 -- Bestimmt in einem Flug:
 --   1. den Airspeed-Faktor des Loggers (Einstellung 80..120 %) gegen das GPS, der Wind wird dabei
@@ -39,10 +39,10 @@
 -- Motor (1.3): Motor-Quelle (Gas/Schalter, laeuft ueber Schwelle) und/oder Vario am Anschlag (ab 8 m/s);
 --   bis 15 s danach (Ausgleiten nach dem Steigflug) zaehlen keine Kreise, Geraden und TEK-Werte. Die
 --   TEK-Werte laufen 2..4 s verzoegert in die Summen, damit der Motorbeginn vor dem Erkennen nicht mitzaehlt.
--- Bedienung (1.3): Ein Tippen ins Widget oeffnet bei Ethos das Widget-Menue, darum gehen Uebernehmen und
---   Neu beginnen ueber Schalter (Quellen in der Konfiguration, aktiv ueber 5 %, zaehlt beim Umlegen).
---   1.4: wahlweise nach der Landung automatisch uebernehmen (nach mind. 60 s Flug, 3 s am Boden; im Simulator
---   am Ende des Logs), fuer Simulator und Fluege ohne freien Schalter.
+-- Bedienung (1.9, Christoph 04.12.2026): Uebernehmen nur in der Konfiguration (Knopf UEBERNEHMEN) und nur am
+--   Boden, keine Schalter mehr (die Schalter von 1.3/1.4 und "nach der Landung automatisch" sind weg, ihre
+--   Speicherplaetze bleiben). Neu begonnen wird von selbst bei jedem Start nach mind. 20 s am Boden (vorher
+--   mind. 30 s Flug). Ohne Druck auf UEBERNEHMEN bleibt die bestehende Korrektur unveraendert.
 -- Sensor (1.5): Vorgabe "SM GPS-Logger 3", das Widget sucht Airspeed, TEK-Vario, GPS, GPS-Geschw. und GPS-Hoehe
 --   selbst (S.Port-AppID mit Instanz 0..15, sonst Ethos-Name; Vario von der hoechsten Instanz her, weil der
 --   Logger eine andere Instanz bekommt, wenn der Empfaenger ein eigenes Vario hat). "Manuell" zeigt die
@@ -1062,18 +1062,14 @@ local function create()
   return w
 end
 
--- Schalter aktiv (ueber 5 %); zaehlt nur das Umlegen, nicht die Stellung beim Start
-local function switchEdge(w, key)
-  local v = readNumber(w[key])
-  local on = v ~= nil and v > 50
-  local prev = w[key .. "_on"]
-  w[key .. "_on"] = on
-  return on and prev == false
-end
-
 -- Messung uebernehmen: Fahrt-Faktor (ab 1 Kreis) und TEK-Korrektur (ab 5 s Fahrtwechsel, r2 ab 0.3, +-5 %)
 local function takeOver(w, now)
   local s = S
+  if s.flying then
+    s.taken = {t = now, ground = true, txt = "Uebernehmen geht nur am Boden"}
+    playToneSafe(400, 400)
+    return
+  end
   local parts = {}
   local k, _, n = airResult(s)
   local airPct, tekPct = nil, nil
@@ -1138,30 +1134,19 @@ local function wakeup(w)
   devStep(w, now)
   measure(now)
   if S then
-    -- 1.8 (Christoph 04.12.2026): Uebernehmen und Neu beginnen nur am Boden; im Flug nur ein Hinweis
-    local tk, rs = switchEdge(w, "swTake"), switchEdge(w, "swReset")
-    if (tk or rs) and S.flying then
-      S.taken = {t = now, ground = true,
-        txt = (tk and "Uebernehmen" or "Neu beginnen") .. " geht nur am Boden - nach der Landung Schalter umlegen"}
-      playToneSafe(400, 400)
-      tk, rs = false, false
-    end
-    if tk then takeOver(w, now) end
-    if rs then
-      local mn = S.model
-      resetAll()
-      S.model = mn
-      S.taken = {t = now, txt = "Messung geloescht, Werte unveraendert", reset = true}   -- 1.7.5: nicht mehr "UEBERNOMMEN"
-      playToneSafe(1000, 300)
-    end
-    -- nach der Landung automatisch uebernehmen (einmal pro Flug)
+    -- 1.9: neuer Start (nach mind. 30 s Flug und 20 s am Boden) beginnt die Messung neu
     local s = S
-    if s.flying then s.autoDone, s.landT = false, nil
-    elseif (w.autoTake or 2) == 1 and s.flyT > 60 and not s.autoDone then
-      if (not s.tas or s.tas < 4) and (not s.gs or s.gs < 2) then
-        s.landT = s.landT or now
-        if now - s.landT >= 3 then s.autoDone = true; takeOver(w, now) end
-      else s.landT = nil end
+    if s.flying then
+      if s.groundT and now - s.groundT >= 20 and s.flyT >= 30 then
+        local mn = s.model
+        resetAll()
+        S.model = mn
+        S.taken = {t = now, reset = true, txt = "Neuer Start: Messung neu begonnen, Korrektur unveraendert"}
+      else
+        s.groundT = nil
+      end
+    elseif s.flyT > 0 then
+      s.groundT = s.groundT or now
     end
     saveResult(w, now)
   end
@@ -1224,12 +1209,11 @@ local function advice(w, s, now)
     if rest > MOTOR_HOLD - 1 then return "MOTOR - PAUSE", "Messung startet 15 s nach Motor aus", C.BLUE end
     return "MOTOR - PAUSE", string.format("Messung startet in %.0f s", math.max(rest, 0)), C.BLUE
   end
-  local takeHow = "Schalter " .. swName(w, "swTake", "(in Konfiguration waehlen)") .. " umlegen"
+  local takeHow = "Konfiguration oeffnen, UEBERNEHMEN druecken"
   if not s.flying then
     local hasAir = airResult(s)
     local hasTek = s.manSec >= 5 and tekResult(s)
     if hasAir or hasTek then
-      if w.autoTake == 1 and not validSource(w.swTake) then return "GELANDET", "Werte werden gleich uebernommen", C.GREEN end
       return "GELANDET - UEBERNEHMEN", takeHow, C.GREEN
     end
     return "BEREIT", "Nach dem Start: ganze Kreise fliegen", C.DIM
@@ -1243,11 +1227,7 @@ local function advice(w, s, now)
   if s.manSec < w.manSec then
     return "FAHRT WECHSELN", string.format("Geradeaus hochziehen und andruecken - %.0f von %d s", s.manSec, w.manSec), C.TXT
   end
-  if w.autoTake == 1 and not validSource(w.swTake) then
-    return "FERTIG - LANDEN", "Die Werte werden nach der Landung uebernommen", C.GREEN
-  end
-  return "FERTIG - LANDEN", (w.autoTake == 1 and "Werte werden nach der Landung uebernommen" or
-    "Nach der Landung " .. takeHow), C.GREEN
+  return "FERTIG - LANDEN", "Nach der Landung: " .. takeHow, C.GREEN
 end
 
 local function paint(w)
@@ -1366,17 +1346,28 @@ local function paint(w)
     FONT_S, C.DIM, "l")
 
   -- Fuss: Schalter
-  local hint = string.format("Uebernehmen: %s    Neu beginnen: %s    Motor: %s",
-    (validSource(w.swTake) and srcName(w.swTake) or (w.autoTake == 1 and "" or "kein Schalter")) ..
-      (w.autoTake == 1 and (validSource(w.swTake) and " + nach Landung" or "nach Landung") or ""),
-    swName(w, "swReset", "kein Schalter"),
+  local hint = string.format("Uebernehmen: in der Konfiguration (am Boden)    Motor: %s",
     validSource(w.motor) and (srcName(w.motor) .. ((w.motorAuto or 1) ~= 2 and " + Vario" or "")) or
       ((w.motorAuto or 1) ~= 2 and "am Vario" or "aus"))
-  local hcol = ((validSource(w.swTake) or w.autoTake == 1) and validSource(w.swReset)) and C.DIM or C.ORANGE
+  local hcol = C.DIM
   drawT(m, foot, W - 2 * m, hint, FONT_XS, hcol, "l")
 end
 
 -- ---------------------------------------------------------------- Konfiguration
+
+-- Was UEBERNEHMEN jetzt nehmen wuerde (gleiche Regeln wie takeOver)
+local function measText(s)
+  local t = {}
+  local k, _, n = airResult(s)
+  if k then t[#t + 1] = string.format("Fahrt %.1f %% (%d Kreise)", 100 * k, n) end
+  local xv, r2, _, se = tekResult(s)
+  if xv and s.manSec >= 5 then
+    if r2 < 0.3 or se > 0.05 then t[#t + 1] = "TEK unsicher"
+    else t[#t + 1] = string.format("TEK %+.1f %%", math.floor(1000 * xv + 0.5) / 10) end
+  end
+  if s.flying then t[#t + 1] = "(im Flug)" end
+  return #t > 0 and table.concat(t, ", ") or "noch nichts gemessen"
+end
 
 local function addSource(w, label, prop)
   local line = form.addLine(label)
@@ -1409,9 +1400,23 @@ local function configure(w)
     for i, t in ipairs(fr) do local l = form.addLine(i == 1 and "  gefunden" or ""); form.addStaticText(l, form.getFieldSlots(l)[0], t) end
     for i, t in ipairs(mi) do local l = form.addLine(i == 1 and "  fehlt" or ""); form.addStaticText(l, form.getFieldSlots(l)[0], t) end
   end
-  addSource(w, "Schalter Uebernehmen", "swTake")
-  addSource(w, "Schalter Neu beginnen", "swReset")
-  addChoice(w, "Nach der Landung automatisch uebernehmen", "autoTake", {{"Nein", 2}, {"Ja", 1}})
+  -- 1.9: Uebernehmen per Knopf (nur am Boden), statt Schalter
+  do
+    local sm = S and measText(S) or "noch nichts gemessen"
+    local tl = form.addLine("Messung")
+    form.addStaticText(tl, form.getFieldSlots(tl)[0], sm)
+    if S and S.taken and S.taken.cfg then
+      local rl = form.addLine("")
+      form.addStaticText(rl, form.getFieldSlots(rl)[0], (S.taken.fail and "NICHT: " or "") .. S.taken.txt)
+    end
+    local bl = form.addLine("Messung als Korrektur")
+    form.addTextButton(bl, nil, "UEBERNEHMEN", function()
+      if not S then return end
+      takeOver(w, os.clock())
+      if S.taken then S.taken.cfg = true end
+      if form.clear then pcall(form.clear); configure(w) end
+    end)
+  end
   addNumber(w, "Airspeed-Faktor im Logger (%)", "curFactor", 50, 200)
   -- ohne form.clear (Seite laesst sich nicht neu aufbauen) die Hand-Felder immer zeigen
   if hand or not form.clear then
