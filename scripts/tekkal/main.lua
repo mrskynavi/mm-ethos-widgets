@@ -1,5 +1,5 @@
 -- @widget  TEK-Kalibrierung
--- @version 1.9
+-- @version 1.9.1
 -- TEK-Kalibrierung fuer Ethos -- Vollbild-Widget fuer den SM GPS-Logger 3 (Airspeed ueber die TEK-Duese).
 -- Bestimmt in einem Flug:
 --   1. den Airspeed-Faktor des Loggers (Einstellung 80..120 %) gegen das GPS, der Wind wird dabei
@@ -489,6 +489,8 @@ local function classResult(c)
 end
 
 -- Ergebnis TEK: beste Verzoegerung, x, Bestimmtheit, ungefaehre Unsicherheit
+local TEK_SE = 0.05      -- 1.9.1: TEK-Korrektur gilt ab Unsicherheit +-5 %
+
 local function tekResult(s)
   if s.sn < 50 then return nil end
   local best, bestV = nil, -1
@@ -1062,7 +1064,7 @@ local function create()
   return w
 end
 
--- Messung uebernehmen: Fahrt-Faktor (ab 1 Kreis) und TEK-Korrektur (ab 5 s Fahrtwechsel, r2 ab 0.3, +-5 %)
+-- Messung uebernehmen: Fahrt-Faktor (ab 1 Kreis) und TEK-Korrektur (ab 5 s Fahrtwechsel, Unsicherheit bis +-5 %)
 local function takeOver(w, now)
   local s = S
   if s.flying then
@@ -1079,8 +1081,9 @@ local function takeOver(w, now)
     parts[#parts + 1] = string.format("Fahrt %.1f %% (%d Kreise)", airPct, n)
   end
   local xv, r2, lag, se = tekResult(s)
-  if xv and s.manSec >= 5 and (r2 < 0.3 or se > 0.05) then
-    parts[#parts + 1] = string.format("TEK unsicher (r2 %.2f), nicht uebernommen", r2)
+  -- 1.9.1: nur die Genauigkeit (se) zaehlt; ein kleines r2 heisst bei passender Duese nur "kaum Einfluss"
+  if xv and s.manSec >= 5 and se > TEK_SE then
+    parts[#parts + 1] = string.format("TEK unsicher (+-%.0f %%), nicht uebernommen", 100 * se)
   elseif xv and s.manSec >= 5 then
     w.tekX = clamp(math.floor(1000 * xv + 0.5), -500, 500)
     w.tekLag = clamp(math.floor(lag / GRID + 0.5), 0, RING - 1)
@@ -1224,6 +1227,11 @@ local function advice(w, s, now)
     return string.format("KREISEN  %d/%d", n + 1, w.circles),
       string.format("Ganze Kreise, eine Richtung, Fahrt ruhig - Kreis %d Grad von 360", math.floor(s.turnNow or 0)), C.TXT
   end
+  local _, _, _, tse = tekResult(s)
+  if s.manSec >= w.manSec and (not tse or tse > TEK_SE) then
+    return "WEITER FAHRT WECHSELN", tse and string.format("TEK noch ungenau (+-%.0f %%, gut ab +-%.0f %%)", 100 * tse, 100 * TEK_SE) or
+      "noch zu wenig TEK-Werte", C.ORANGE
+  end
   if s.manSec < w.manSec then
     return "FAHRT WECHSELN", string.format("Geradeaus hochziehen und andruecken - %.0f von %d s", s.manSec, w.manSec), C.TXT
   end
@@ -1362,7 +1370,7 @@ local function measText(s)
   if k then t[#t + 1] = string.format("Fahrt %.1f %% (%d Kreise)", 100 * k, n) end
   local xv, r2, _, se = tekResult(s)
   if xv and s.manSec >= 5 then
-    if r2 < 0.3 or se > 0.05 then t[#t + 1] = "TEK unsicher"
+    if se > TEK_SE then t[#t + 1] = string.format("TEK unsicher (+-%.0f %%)", 100 * se)
     else t[#t + 1] = string.format("TEK %+.1f %%", math.floor(1000 * xv + 0.5) / 10) end
   end
   if s.flying then t[#t + 1] = "(im Flug)" end
