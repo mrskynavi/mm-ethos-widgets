@@ -1,5 +1,5 @@
 -- @widget  TEK-Kalibrierung
--- @version 1.7.4
+-- @version 1.7.5
 -- TEK-Kalibrierung fuer Ethos -- Vollbild-Widget fuer den SM GPS-Logger 3 (Airspeed ueber die TEK-Duese).
 -- Bestimmt in einem Flug:
 --   1. den Airspeed-Faktor des Loggers (Einstellung 80..120 %) gegen das GPS, der Wind wird dabei
@@ -1143,7 +1143,7 @@ local function wakeup(w)
       local mn = S.model
       resetAll()
       S.model = mn
-      S.taken = {t = now, txt = "Neu begonnen"}
+      S.taken = {t = now, txt = "Messung geloescht, Werte unveraendert", reset = true}   -- 1.7.5: nicht mehr "UEBERNOMMEN"
       playToneSafe(1000, 300)
     end
     -- nach der Landung automatisch uebernehmen (einmal pro Flug)
@@ -1198,6 +1198,7 @@ end
 -- Was jetzt fliegen? Befehl (gross), Erklaerung, Farbe
 local function advice(w, s, now)
   if s.taken and now - s.taken.t < 8 then
+    if s.taken.reset then return "NEU BEGONNEN", s.taken.txt, C.BLUE end
     return s.taken.fail and "NICHTS ZU UEBERNEHMEN" or "UEBERNOMMEN", s.taken.txt, s.taken.fail and C.ORANGE or C.GREEN
   end
   local auto = (w.dev or 1) == 1
