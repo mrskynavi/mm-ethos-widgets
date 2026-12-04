@@ -1,5 +1,5 @@
 -- @widget  TEK-Kalibrierung
--- @version 1.7.5
+-- @version 1.8
 -- TEK-Kalibrierung fuer Ethos -- Vollbild-Widget fuer den SM GPS-Logger 3 (Airspeed ueber die TEK-Duese).
 -- Bestimmt in einem Flug:
 --   1. den Airspeed-Faktor des Loggers (Einstellung 80..120 %) gegen das GPS, der Wind wird dabei
@@ -1138,8 +1138,16 @@ local function wakeup(w)
   devStep(w, now)
   measure(now)
   if S then
-    if switchEdge(w, "swTake") then takeOver(w, now) end
-    if switchEdge(w, "swReset") then
+    -- 1.8 (Christoph 04.12.2026): Uebernehmen und Neu beginnen nur am Boden; im Flug nur ein Hinweis
+    local tk, rs = switchEdge(w, "swTake"), switchEdge(w, "swReset")
+    if (tk or rs) and S.flying then
+      S.taken = {t = now, ground = true,
+        txt = (tk and "Uebernehmen" or "Neu beginnen") .. " geht nur am Boden - nach der Landung Schalter umlegen"}
+      playToneSafe(400, 400)
+      tk, rs = false, false
+    end
+    if tk then takeOver(w, now) end
+    if rs then
       local mn = S.model
       resetAll()
       S.model = mn
@@ -1199,6 +1207,7 @@ end
 local function advice(w, s, now)
   if s.taken and now - s.taken.t < 8 then
     if s.taken.reset then return "NEU BEGONNEN", s.taken.txt, C.BLUE end
+    if s.taken.ground then return "NUR AM BODEN", s.taken.txt, C.ORANGE end
     return s.taken.fail and "NICHTS ZU UEBERNEHMEN" or "UEBERNOMMEN", s.taken.txt, s.taken.fail and C.ORANGE or C.GREEN
   end
   local auto = (w.dev or 1) == 1
@@ -1215,7 +1224,16 @@ local function advice(w, s, now)
     if rest > MOTOR_HOLD - 1 then return "MOTOR - PAUSE", "Messung startet 15 s nach Motor aus", C.BLUE end
     return "MOTOR - PAUSE", string.format("Messung startet in %.0f s", math.max(rest, 0)), C.BLUE
   end
-  if not s.flying then return "BEREIT", "Nach dem Start: ganze Kreise fliegen", C.DIM end
+  local takeHow = "Schalter " .. swName(w, "swTake", "(in Konfiguration waehlen)") .. " umlegen"
+  if not s.flying then
+    local hasAir = airResult(s)
+    local hasTek = s.manSec >= 5 and tekResult(s)
+    if hasAir or hasTek then
+      if w.autoTake == 1 and not validSource(w.swTake) then return "GELANDET", "Werte werden gleich uebernommen", C.GREEN end
+      return "GELANDET - UEBERNEHMEN", takeHow, C.GREEN
+    end
+    return "BEREIT", "Nach dem Start: ganze Kreise fliegen", C.DIM
+  end
   local n = #s.circles
   if s.fit then return "KREIS GEZAEHLT ...", "wird gerechnet", C.BLUE end
   if n < w.circles then
@@ -1228,8 +1246,8 @@ local function advice(w, s, now)
   if w.autoTake == 1 and not validSource(w.swTake) then
     return "FERTIG - LANDEN", "Die Werte werden nach der Landung uebernommen", C.GREEN
   end
-  return "FERTIG - UEBERNEHMEN", "Schalter " .. swName(w, "swTake", "(in Konfiguration waehlen)") .. " umlegen" ..
-    (w.autoTake == 1 and " oder landen" or ""), C.GREEN
+  return "FERTIG - LANDEN", (w.autoTake == 1 and "Werte werden nach der Landung uebernommen" or
+    "Nach der Landung " .. takeHow), C.GREEN
 end
 
 local function paint(w)
@@ -1244,15 +1262,23 @@ local function paint(w)
   local sH, xsH = textHeight(FONT_S), textHeight(FONT_XS)
   local xlH = textHeight(FONT_XL)
 
-  -- Kopf: Live-Werte
-  local live = string.format("Fahrt %s  GPS %s  TAS %s km/h   TEK %s  korr %s m/s",
-    s.ias and string.format("%.0f", s.ias * KMH) or "--",
-    s.gs and string.format("%.0f", s.gs * KMH) or "--",
-    s.tas and string.format("%.0f", s.tas * KMH) or "--",
-    s.vario and string.format("%+.1f", s.vario) or "--",
-    s.teKorr and string.format("%+.1f", s.teKorr) or "--")
-  drawT(m, 3, W - 2 * m, live, FONT_S, C.TXT, "l")
-  local y = sH + 8
+  -- Kopf: Live-Werte in Zellen, Wert gross (1.8: Christoph, eine Zeile in FONT_S war zu klein)
+  local big = H >= 300
+  local vF, rF = big and FONT_XL or FONT_L, big and FONT_XL or FONT_L
+  local vH = textHeight(vF)
+  local cells = {
+    {"Fahrt km/h", s.ias and string.format("%.0f", s.ias * KMH) or "--"},
+    {"GPS km/h", s.gs and string.format("%.0f", s.gs * KMH) or "--"},
+    {"TAS km/h", s.tas and string.format("%.0f", s.tas * KMH) or "--"},
+    {"TEK m/s", s.vario and string.format("%+.1f", s.vario) or "--"},
+    {"TEK korr. m/s", s.teKorr and string.format("%+.1f", s.teKorr) or "--"}}
+  local cw = math.floor((W - 2 * m) / #cells)
+  for i, c in ipairs(cells) do
+    local cx = m + (i - 1) * cw
+    drawT(cx, 2, cw - 4, c[1], FONT_XS, C.DIM, "l")
+    drawT(cx, 2 + xsH, cw - 4, c[2], vF, C.TXT, "l")
+  end
+  local y = 2 + xsH + vH + 6
 
   -- Befehl gross
   local cmd, det, acol = advice(w, s, now)
@@ -1272,43 +1298,43 @@ local function paint(w)
   y = top
   drawT(xL, y, colW, "FAHRT-KORREKTUR", FONT_XS, C.DIM, "l")
   y = y + xsH + 2
-  local lH = textHeight(FONT_L)
+  local lH = textHeight(rF)
   local k, sp, n = airResult(s)
   if k then
     local col = (n >= w.circles and sp < 0.02) and C.GREEN or C.ORANGE
     if k < 0.8 or k > 1.25 then col = C.RED end
-    local _, tw = drawT(xL, y, colW, string.format("%.1f %%", 100 * k), FONT_L, col, "l")
-    drawT(xL + tw + 8, y, colW - tw - 8, string.format("+-%.1f %%, %d Kreise", 100 * sp, n), FONT_XS, C.TXT, "l")
-    drawT(xL + tw + 8, y + xsH, colW - tw - 8, string.format("oder im Logger %d %%", math.floor(w.curFactor * k + 0.5)),
-      FONT_XS, C.DIM, "l")
+    local _, tw = drawT(xL, y, colW, string.format("%.1f %%", 100 * k), rF, col, "l")
+    drawT(xL + tw + 8, y, colW - tw - 8, string.format("+-%.1f %%, %d Kreise", 100 * sp, n), FONT_S, C.TXT, "l")
+    drawT(xL + tw + 8, y + sH, colW - tw - 8, string.format("oder im Logger %d %%", math.floor(w.curFactor * k + 0.5)),
+      FONT_S, C.DIM, "l")
   else
-    drawT(xL, y, colW, "--", FONT_L, C.DIM, "l")
+    drawT(xL, y, colW, "--", rF, C.DIM, "l")
   end
   y = y + lH + 2
-  drawT(xL, y, colW, string.format("eingestellt (Fahrt korr.): %.1f %%", (w.airK or 1000) / 10), FONT_XS, C.DIM, "l")
-  y = y + xsH
+  drawT(xL, y, colW, string.format("eingestellt (Fahrt korr.): %.1f %%", (w.airK or 1000) / 10), FONT_S, C.DIM, "l")
+  y = y + sH
   if s.lastReject and now - s.lastReject.t < 15 then
-    drawT(xL, y, colW, "verworfen: " .. s.lastReject.why, FONT_XS, C.ORANGE, "l")
-    y = y + xsH
+    drawT(xL, y, colW, "verworfen: " .. s.lastReject.why, FONT_S, C.ORANGE, "l")
+    y = y + sH
   end
   local cs = s.circles
   for i = #cs, 1, -1 do
-    if y + xsH > foot then break end
+    if y + sH > foot then break end
     local c = cs[i]
     drawT(xL, y, colW, string.format("%.0f km/h  k %.3f  Wind %.0f/%03d", c.ias * KMH, c.k, c.wind * KMH,
-      math.floor(c.from + 0.5) % 360), FONT_XS, C.TXT, "l")
-    y = y + xsH
+      math.floor(c.from + 0.5) % 360), FONT_S, C.TXT, "l")
+    y = y + sH
   end
   local keys = {}
   for ci in pairs(s.cls) do keys[#keys + 1] = ci end
   table.sort(keys)
   for _, ci in ipairs(keys) do
-    if y + xsH > foot then break end
+    if y + sH > foot then break end
     local kc, opp = classResult(s.cls[ci])
     if kc then
       drawT(xL, y, colW, string.format("Gerade %d-%d: k %.3f %s", ci * 10, ci * 10 + 10, kc,
-        opp and "" or "(Gegenrichtung fehlt)"), FONT_XS, opp and C.TXT or C.DIM, "l")
-      y = y + xsH
+        opp and "" or "(Gegenrichtung fehlt)"), FONT_S, opp and C.TXT or C.DIM, "l")
+      y = y + sH
     end
   end
 
@@ -1319,25 +1345,25 @@ local function paint(w)
   local x, r2, lag, se = tekResult(s)
   if x and s.manSec >= 5 then
     local col = (s.manSec >= w.manSec and se < 0.04) and C.GREEN or C.ORANGE
-    local _, tw = drawT(xR, y, colW, string.format("%+.0f %%", 100 * x), FONT_L, col, "l")
-    drawT(xR + tw + 8, y, colW - tw - 8, string.format("+-%.0f %%, r2 %.2f", 100 * se, r2), FONT_XS, C.TXT, "l")
-    drawT(xR + tw + 8, y + xsH, colW - tw - 8, string.format("Verz. %.1f s, %.0f s Wechsel", lag, s.manSec), FONT_XS, C.TXT, "l")
+    local _, tw = drawT(xR, y, colW, string.format("%+.0f %%", 100 * x), rF, col, "l")
+    drawT(xR + tw + 8, y, colW - tw - 8, string.format("+-%.0f %%, r2 %.2f", 100 * se, r2), FONT_S, C.TXT, "l")
+    drawT(xR + tw + 8, y + sH, colW - tw - 8, string.format("Verz. %.1f s, %.0f s Wechsel", lag, s.manSec), FONT_S, C.TXT, "l")
     y = y + lH + 2
     local txt = x > 0.02 and "Duese kompensiert zu wenig" or x < -0.02 and "Duese kompensiert zu stark" or "Duese passt"
-    drawT(xR, y, colW, txt, FONT_XS, C.TXT, "l")
-    y = y + xsH
+    drawT(xR, y, colW, txt, FONT_S, C.TXT, "l")
+    y = y + sH
   else
-    drawT(xR, y, colW, "--", FONT_L, C.DIM, "l")
+    drawT(xR, y, colW, "--", rF, C.DIM, "l")
     y = y + lH + 2
-    drawT(xR, y, colW, string.format("Fahrtwechsel %.0f s", s.manSec), FONT_XS, C.DIM, "l")
-    y = y + xsH
+    drawT(xR, y, colW, string.format("Fahrtwechsel %.0f s", s.manSec), FONT_S, C.DIM, "l")
+    y = y + sH
   end
   if k then
-    drawT(xR, y, colW, string.format("aus Fahrt-Korrektur erwartet %+.0f %%", 100 * (k * k - 1)), FONT_XS, C.DIM, "l")
-    y = y + xsH
+    drawT(xR, y, colW, string.format("aus Fahrt-Korrektur erwartet %+.0f %%", 100 * (k * k - 1)), FONT_S, C.DIM, "l")
+    y = y + sH
   end
   drawT(xR, y, colW, string.format("eingestellt (TEK korr.): %+.1f %%, %.1f s", (w.tekX or 0) / 10, (w.tekLag or 0) * GRID),
-    FONT_XS, C.DIM, "l")
+    FONT_S, C.DIM, "l")
 
   -- Fuss: Schalter
   local hint = string.format("Uebernehmen: %s    Neu beginnen: %s    Motor: %s",
