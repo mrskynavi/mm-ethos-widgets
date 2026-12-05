@@ -1,5 +1,5 @@
 -- @widget  Polarflug
--- @version 1.8
+-- @version 1.9
 -- Polarflug fuer Ethos -- Vollbild-Widget, hilft beim Erfliegen der Polare.
 --
 -- Anzeige 1 (Balken): ein Balken pro Geschwindigkeitsbereich (Standard 20-30, 30-40 ... km/h).
@@ -17,6 +17,9 @@
 --   Messung, ausserhalb bleibt die bisherige Polare ("Bereich ergaenzen"). 1.7 (Christoph 01.12.2026):
 --   polaren.lua gehoert der App, die sie bei jedem Anschliessen neu schreibt; darum eine eigene Datei. Ob die
 --   App-Polare oder die Messung gilt, waehlt man pro Modell in SkyNavigator oder Sollfahrt (polarwahl.lua).
+-- 1.9 (Christoph 05.12.2026): SPEICHERN auch in der Konfiguration (ein Druck, Ergebnis steht darunter). Ansicht
+--   Balken/Polare zusaetzlich ueber eine Schalter-Quelle "Ansicht-Schalter" (aktiv = Polare); es zaehlt nur das
+--   Umlegen, der Knopf im Bild schaltet weiter dazwischen um (z.B. im Simulator).
 --
 -- Messpunkt (gleiche Filter wie der Tab Polare der App): eine Sekunde Gleitflug,
 --   Motor aus und 15 s danach, geradeaus (Kurs aendert unter 8 Grad/s), Fahrt aendert unter
@@ -1359,6 +1362,12 @@ local function wakeup(w)
   end
 
   SN.step(w, now)       -- 1.6: leere Quellen des Sensor-Geraets nachsuchen
+  -- 1.9: Ansicht ueber Schalter (nur beim Umlegen, Knopf im Bild bleibt)
+  local vsw = validSource(w.viewSw) and readNumber(w.viewSw)
+  if vsw ~= nil and vsw ~= false then
+    local on = vsw > 0
+    if on ~= w.viewSwOn then w.viewSwOn = on; w.view = on and 2 or 1; lcd.invalidate() end
+  end
   -- 1.8: Korrektur-Datei am Boden alle 60 s neu lesen (UEBERNEHMEN in der TEK-Kalibrierung)
   if w.dev == 1 and (w.tasS or 0) < 5 and now - (w.korrT or -1e9) >= 60 then w.snKorr = SN.korrFile(w) end
 
@@ -1808,6 +1817,31 @@ local function configure(w)
   addNumber(w, "Ansage-Verzoegerung (0.1 s)", "annDelay", 0, 100)
   addNumber(w, "Mindestfahrt Ansage (km/h)", "minSpeed", 0, 100)
 
+  -- 1.9: Messung speichern hier (im Bild: Polare-Ansicht, zweimal tippen)
+  line = form.addLine("Messung als Polare")
+  form.addStaticText(line, form.getFieldSlots(line)[0], w.polarFit and string.format("Kurve aus %d Punkten bereit", #w.pv)
+    or "noch keine Kurve")
+  if w.saveMsg and w.saveMsgCfg then
+    line = form.addLine("")
+    form.addStaticText(line, form.getFieldSlots(line)[0], w.saveMsg)
+  end
+  line = form.addLine("Messung speichern (polaren_flug.lua)")
+  if form.addTextButton then
+    form.addTextButton(line, nil, "SPEICHERN", function()
+      local now = os.clock()
+      if not w.polarFit then
+        w.saveMsg, w.saveMsgErr = "Noch keine Kurve zum Speichern", true
+      else
+        local msg, err = writeMeasuredPolar(w)
+        w.saveMsg, w.saveMsgErr = msg or ("Speichern: " .. tostring(err)), msg == nil
+      end
+      w.saveMsgT, w.saveMsgCfg = now, true
+      rebuild()
+      return true
+    end)
+  end
+  addSource(w, "Ansicht-Schalter (aktiv = Polare)", "viewSw")
+
   line = form.addLine("Messpunkte")
   form.addStaticText(line, form.getFieldSlots(line)[0], string.format("%d (%s)", #w.pv, fileName(w)))
   line = form.addLine("Messpunkte loeschen")
@@ -1847,6 +1881,7 @@ local function read(w)
     w.airUnit = (type(au) == "number") and au or 1
     w.crsSrc = validSource(storage.read("crsSrc"))
     w.satSrc = validSource(storage.read("satSrc"))
+    w.viewSw = validSource(storage.read("viewSw"))   -- 1.9
   end
   w.cntSig = nil
   SN.fill(w, false)          -- 1.6: leere Felder des Sensor-Geraets fuellen
@@ -1864,6 +1899,7 @@ local function write(w)
   storage.write("airUnit", w.airUnit or 1)
   storage.write("crsSrc", w.crsSrc)
   storage.write("satSrc", w.satSrc)
+  storage.write("viewSw", w.viewSw)                 -- 1.9
 end
 
 local function init()
