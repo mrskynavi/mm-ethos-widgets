@@ -1,5 +1,5 @@
 -- @widget  Polarflug
--- @version 1.7.1
+-- @version 1.8
 -- Polarflug fuer Ethos -- Vollbild-Widget, hilft beim Erfliegen der Polare.
 --
 -- Anzeige 1 (Balken): ein Balken pro Geschwindigkeitsbereich (Standard 20-30, 30-40 ... km/h).
@@ -519,6 +519,8 @@ local function findKmhUnit()
   return kmhUnit
 end
 
+local SN   -- 1.8: Sensor-Geraet und TEK-Korrektur (weiter unten), hier schon fuer airspeedTas bekannt
+
 -- Fahrt vom Staudruck-Sensor in m/s (wahre Fahrt), nil wenn keiner oder unplausibel (siehe Kopf)
 local function airspeedTas(w, now, dt, gs)
   local src = validSource(w.airSrc)
@@ -538,6 +540,8 @@ local function airspeedTas(w, now, dt, gs)
   local ias = v * (u == 2 and 1 / KMH or u == 3 and 0.514444 or u == 5 and 0.44704 or 1)
   if v ~= w.asRaw then w.asRaw, w.asChg = v, now end
   local sigma = (1 - 2.2558e-5 * clamp(w.alt or 0, -500, 6000)) ^ 4.2559
+  if SN.korrOn(w, "vario") then SN.TK.step(w, dt, ias / math.sqrt(sigma)) end      -- 1.8: TEK aus der rohen Fahrt
+  if SN.korrOn(w, "airSrc") then ias = ias * w.korrV.airK / 1000 end
   w.asTas = lpf(w.asTas, ias / math.sqrt(sigma), dt, 0.2)
   if now - (w.asChg or now) >= 5 or (w.asTas < 5 and (gs or 0) > 12) then return nil end
   return w.asTas
@@ -1054,7 +1058,7 @@ end
 -- barometrisch. Wechsel des Geraets oder "Neu suchen" ueberschreibt die Felder des Geraets; sonst werden nur leere
 -- Felder gefuellt, auch im Betrieb (eine Rolle pro wakeup, Runde alle 20 s), eine Wahl von Hand bleibt.
 -- dev: 1 = SM GPS-Logger 3, 2 = FrSky Vario (+ FrSky-GPS), 0 = keines (Quellen von Hand wie bis 1.5).
-local SN = {
+SN = {
   KEYS = {"gps", "gpsSpd", "gpsAlt", "vario", "airSrc", "crsSrc", "satSrc"},
   ROLE = {
     gps    = {dev = "gps",   lbl = "GPS",      ids = {0x0800}, names = {"GPS"}},
@@ -1108,15 +1112,82 @@ function SN.get(spec)
   return src
 end
 
--- Korrektur der TEK-Kalibrierung fuer dieses Modell vorhanden? (gleicher Dateiname wie in scripts/tekkal)
-function SN.korrFile()
+-- Korrektur der TEK-Kalibrierung fuer dieses Modell lesen (gleicher Dateiname wie in scripts/tekkal).
+-- 1.8 (Christoph 05.12.2026): Werte gleich mitlesen, Polarflug korrigiert selbst wie SkyNavigator 1.50 (SN.TK):
+-- TEK korr. = Logger-TEK + tekX/1000 * d(TAS^2/2g)/dt (0.1-s-Raster, lpf 0.25 s, tekLag Schritte verzoegert),
+-- Fahrt korr. = Logger-Fahrt * airK/1000. Gilt nur mit Sensor-Geraet SM-Logger und den rohen Logger-Sensoren;
+-- steht in einem Feld schon der Sensor "TEK korr."/"Fahrt korr." der TEK-Kalibrierung, nicht doppelt.
+function SN.korrFile(w)
+  if w then w.korrV, w.korrT = nil, os.clock() end
   if not (io and io.open) then return false end
   local name = "korrektur_" .. tostring(currentModelName() or "Modell"):gsub("[^%w%-_]", "_") .. ".txt"
   for _, d in ipairs(SN.KORR_DIRS) do
     local ok, f = pcall(io.open, d .. name, "r")
-    if ok and f then pcall(f.close, f); return true end
+    if ok and f then
+      local okR, text = pcall(f.read, f, "*a")
+      pcall(f.close, f)
+      text = okR and tostring(text or "") or ""
+      local r = {}
+      local a, b = text:match("^(%-?%d+);(%d+)")
+      if a then r.tekX, r.tekLag = a, b end
+      for k, v in text:gmatch("([%w]+)=([^\r\n]*)") do r[k] = v end
+      if w then
+        w.korrV = {tekX = clamp(tonumber(r.tekX) or 0, -500, 500), tekLag = clamp(tonumber(r.tekLag) or 0, 0, 15),
+          airK = clamp(tonumber(r.airK) or 1000, 500, 2000)}
+      end
+      return true
+    end
   end
   return false
+end
+
+-- ist src der Korrektur-Sensor der TEK-Kalibrierung (dann schon korrigiert)?
+function SN.isKorrSensor(src, R)
+  if not SN.isSet(src) then return false end
+  if SN.call(src, "appId") == R.korr then return true end
+  return SN.call(src, "name") == R.kname
+end
+
+-- Korrektur fuer Rolle k anwenden? (Logger, Datei da, Feld mit rohem Sensor)
+function SN.korrOn(w, k)
+  return w.korrV ~= nil and w.dev == 1 and SN.isSet(w[k]) and not SN.isKorrSensor(w[k], SN.ROLE[k])
+end
+
+SN.TK = {}
+function SN.TK.step(w, dt, tasRaw)
+  local s = w.tk
+  if not s then s = {acc = 0, ri = 0, r = {}}; w.tk = s end
+  s.acc = s.acc + dt
+  if s.acc >= 0.1 then
+    s.acc = s.acc - 0.1
+    if s.acc > 0.1 then s.acc = 0 end
+    local Es0 = s.Es
+    s.Es = lpf(s.Es, tasRaw * tasRaw / 19.62, 0.1, 0.25)
+    s.ri = s.ri % 16 + 1
+    s.r[s.ri] = Es0 and (s.Es - Es0) / 0.1 or 0
+  end
+end
+function SN.TK.corr(w)
+  local s, K = w.tk, w.korrV
+  if not (s and K and s.ri > 0) then return 0 end
+  return K.tekX / 1000 * (s.r[(s.ri - K.tekLag - 1) % 16 + 1] or 0)
+end
+
+-- Text fuer Fusszeile/Konfiguration: was gerade korrigiert wird
+function SN.korrText(w)
+  if (w.dev or 0) ~= 1 then return nil end
+  local K = w.korrV
+  if not K then return "ohne Korrektur (keine Datei)" end
+  local a, t = SN.korrOn(w, "airSrc"), SN.korrOn(w, "vario")
+  local pa = SN.isKorrSensor(w.airSrc, SN.ROLE.airSrc)
+  local pt = SN.isKorrSensor(w.vario, SN.ROLE.vario)
+  local function part(on, pre, lbl, v)
+    if on then return lbl .. " " .. v end
+    if pre then return lbl .. " (Sensor korr.)" end
+    return lbl .. " AUS"
+  end
+  return "KORR " .. part(a, pa, "Fahrt", string.format("x%.3f", K.airK / 1000)) .. "  " ..
+    part(t, pt, "TEK", string.format("%+.1f%%", K.tekX / 10)), (a or pa) and (t or pt)
 end
 
 function SN.wanted(w, R)
@@ -1131,11 +1202,7 @@ end
 function SN.find(w, k)
   local R = SN.ROLE[k]
   if not SN.wanted(w, R) then return nil end
-  if R.korr and w.dev == 1 and w.snKorr then
-    local src = SN.get(R.korr)
-    local id = src and SN.call(src, "appId")
-    if src and (id == nil or id == R.korr) then return src, true end
-  end
+  -- 1.8: rohe Logger-Sensoren; die Korrektur rechnet Polarflug selbst (SN.TK)
   local desc = k == "vario" and w.dev == 1
   for _, id in ipairs(R.ids) do
     for j = 0, 15 do
@@ -1168,7 +1235,7 @@ end
 
 function SN.fill(w, force)
   if (w.dev or 0) < 1 then return end
-  w.snKorr = w.dev == 1 and SN.korrFile()
+  w.snKorr = w.dev == 1 and SN.korrFile(w)
   for _, k in ipairs(SN.KEYS) do SN.fillKey(w, k, force) end
   w.snI, w.snNext = 0, nil
 end
@@ -1193,7 +1260,8 @@ function SN.summary(w)
       local src = w[k]
       if SN.isSet(src) then
         local t = R.lbl
-        if R.korr and SN.call(src, "appId") == R.korr then t = R.lbl .. " (" .. R.kname .. ")" end
+        if R.korr and SN.isKorrSensor(src, R) then t = R.lbl .. " (" .. R.kname .. ")"
+        elseif R.korr and SN.korrOn(w, k) then t = R.lbl .. " (korrigiert)" end
         fr[#fr + 1] = t
       elseif k ~= "satSrc" then mi[#mi + 1] = R.lbl end
     end
@@ -1291,9 +1359,12 @@ local function wakeup(w)
   end
 
   SN.step(w, now)       -- 1.6: leere Quellen des Sensor-Geraets nachsuchen
+  -- 1.8: Korrektur-Datei am Boden alle 60 s neu lesen (UEBERNEHMEN in der TEK-Kalibrierung)
+  if w.dev == 1 and (w.tasS or 0) < 5 and now - (w.korrT or -1e9) >= 60 then w.snKorr = SN.korrFile(w) end
 
   -- Hoehe: GPS-Hoehe, sonst aus dem Vario aufintegriert (wie Sollfahrt)
   local vario = readNumber(w.vario)
+  if vario ~= nil and SN.korrOn(w, "vario") then vario = vario + SN.TK.corr(w) end   -- 1.8 TEK korr.
   w.varioNow = vario
   local alt = readNumber(w.gpsAlt)
   if alt == nil then
@@ -1439,7 +1510,11 @@ local function paintFoot(w, W, H, now)
   elseif w.annErr then rt, rc = "ANSAGE: " .. string.sub(w.annErr, 1, 40), C.RED
   elseif w.saveErr then rt, rc = "SPEICHERN: " .. string.sub(w.saveErr, 1, 40), C.RED
   elseif w.satN and w.satN < 6 and w.gpsOk then rt, rc = string.format("GPS %d SAT  |  %s", w.satN, rt), C.ORANGE
-  elseif w.annText and now - (w.annT or 0) < 4 then rt = w.annText .. "  |  " .. rt end
+  elseif w.annText and now - (w.annT or 0) < 4 then rt = w.annText .. "  |  " .. rt
+  else
+    local kt, kok = SN.korrText(w)                     -- 1.8: sichtbar, ob die TEK-Korrektur wirkt
+    if kt then rt, rc = kt .. "  |  " .. rt, kok and C.GREEN or C.ORANGE end
+  end
   drawT(W / 2, y, W / 2 - m, rt, FONT_XS, rc, "r")
   return xsH + 6
 end
