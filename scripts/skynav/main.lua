@@ -243,46 +243,88 @@ end
 -- <<< END shared/density.lua
 -- >>> BEGIN shared/tek.lua
 -- Shared Module: tek.lua
--- Einheitliches Lesen/Schreiben von scripts/tekkal/korrektur_<Modell>.txt
--- inklusive gelerntem Vario-Faktor pro Modell (varioFactor, Standard 1.0).
+-- Einheitliches Lesen von scripts/tekkal/korrektur_<Modell>.txt und die TEK-/Fahrt-Korrektur daraus.
+-- Die Datei schreibt die TEK-Kalibrierung: Zeilen key=Wert, tekX in Promille, tekLag in 0.1-s-Schritten, airK in
+-- Promille (alt: erste Zeile "tekX;tekLag"), dazu der gelernte Vario-Faktor pro Modell (varioFactor, Standard 1.0).
+-- SkyNavigator und Polarflug korrigieren damit die rohen Logger-Sensoren selbst (gleich wie die Quellen
+-- "TEK korr." und "Fahrt korr." der TEK-Kalibrierung):
+--   TEK korr.  = Logger-TEK + tekX/1000 * d(TAS^2/2g)/dt (0.1-s-Raster, lpf 0.25 s, um tekLag Schritte verzoegert)
+--   Fahrt korr. = Logger-Fahrt * airK/1000
 local MM_TEK = {}
 
-function MM_TEK.parseCalibration(text)
-  local out = { airK = 1.0, airKind = 1, tekX = 0.0, tekLag = 0.0, varioFactor = 1.0, sensors = {} }
-  if type(text) ~= "string" then return out end
-  for line in text:gmatch("[^\r\n]+") do
-    local s = line:match("^%s*(.-)%s*$")
-    if s ~= "" and s:sub(1, 1) ~= "#" then
-      local k, v = s:match("^([%w_]+)%s*=%s*(.+)$")
-      if k and v then
-        local n = tonumber(v)
-        if k == "airK" and n and n > 0.5 and n < 1.8 then out.airK = n
-        elseif k == "airKind" and (n == 1 or n == 2) then out.airKind = n
-        elseif k == "tekX" and n and math.abs(n) <= 2.0 then out.tekX = n
-        elseif k == "tekLag" and n and n >= -1.0 and n <= 2.0 then out.tekLag = n
-        elseif k == "varioFactor" and n and n >= 0.5 and n <= 1.8 then out.varioFactor = n
-        else out.sensors[k] = v end
-      else
-        local a, b = s:match("^([%+%-]?%d+%.?%d*);([%+%-]?%d+%.?%d*)$")
-        if a and b then
-          out.tekX = tonumber(a) or 0
-          out.tekLag = tonumber(b) or 0
-        end
-      end
-    end
-  end
-  return out
+MM_TEK.DIRS = {"/scripts/tekkal/", "scripts/tekkal/", "../tekkal/"}
+
+function MM_TEK.clamp(x, lo, hi) if x < lo then return lo elseif x > hi then return hi end return x end
+
+function MM_TEK.fileName(model)
+  return "korrektur_" .. tostring(model or "Modell"):gsub("[^%w%-_]", "_") .. ".txt"
 end
 
--- Korrigiert das gemessene Vario um den gelernten Modell-Vario-Faktor und optional den TEK-Anteil.
+-- Rohwerte (Texte) der Datei: {tekX = "...", airK = "...", air = "Sensorname", ...}
+function MM_TEK.parseRaw(text)
+  text = tostring(text or "")
+  local r = {}
+  local a, b = text:match("^(%-?%d+);(%d+)")
+  if a then r.tekX, r.tekLag = a, b end
+  for k, v in text:gmatch("([%w]+)=([^\r\n]*)") do r[k] = v end
+  return r
+end
+
+-- Korrekturwerte, begrenzt: tekX -500..500 Promille, tekLag 0..15 Schritte, airK 500..2000 Promille, varioFactor 0.5..1.8
+function MM_TEK.values(r)
+  r = r or {}
+  return {tekX = MM_TEK.clamp(tonumber(r.tekX) or 0, -500, 500), tekLag = MM_TEK.clamp(tonumber(r.tekLag) or 0, 0, 15),
+    airK = MM_TEK.clamp(tonumber(r.airK) or 1000, 500, 2000), varioFactor = MM_TEK.clamp(tonumber(r.varioFactor) or 1, 0.5, 1.8)}
+end
+
+-- Datei des Modells lesen. Liefert Werte (MM_TEK.values), Rohwerte und Pfad, oder nil ohne Datei.
+function MM_TEK.read(model, dirs)
+  if not (io and io.open) then return nil end
+  local name = MM_TEK.fileName(model)
+  for _, d in ipairs(dirs or MM_TEK.DIRS) do
+    local ok, f = pcall(io.open, d .. name, "r")
+    if ok and f then
+      local okR, text = pcall(f.read, f, "*a")
+      pcall(f.close, f)
+      local raw = MM_TEK.parseRaw(okR and text or "")
+      return MM_TEK.values(raw), raw, d .. name
+    end
+  end
+  return nil
+end
+
+-- TEK-Korrektur: Aenderung der Bewegungsenergie aus der rohen wahren Fahrt (m/s) mitfuehren. Zustand in holder.tk.
+MM_TEK.A = 1 - math.exp(-0.1 / 0.25)          -- lpf 0.25 s im 0.1-s-Raster
+function MM_TEK.step(holder, dt, tasRaw)
+  local s = holder.tk
+  if not s then s = {acc = 0, ri = 0, r = {}}; holder.tk = s end
+  s.acc = s.acc + dt
+  if s.acc >= 0.1 then
+    s.acc = s.acc - 0.1
+    if s.acc > 0.1 then s.acc = 0 end
+    local Es0, e = s.Es, tasRaw * tasRaw / 19.62
+    s.Es = Es0 and (Es0 + MM_TEK.A * (e - Es0)) or e
+    s.ri = s.ri % 16 + 1
+    s.r[s.ri] = Es0 and (s.Es - Es0) / 0.1 or 0
+  end
+end
+
+-- Korrektur in m/s, die zum rohen TEK-Vario addiert wird (K = MM_TEK.values)
+function MM_TEK.corr(holder, K)
+  local s = holder.tk
+  if not (s and K and s.ri > 0) then return 0 end
+  return K.tekX / 1000 * (s.r[(s.ri - K.tekLag - 1) % 16 + 1] or 0)
+end
+
+-- Vario mit dem gelernten Vario-Faktor des Modells (nur Messung/Rechnung, der Vario-Ton bleibt roh)
 function MM_TEK.applyVario(varioRaw, varioFactor, tekCorr)
   if type(varioRaw) ~= "number" then return nil end
-  local vf = (type(varioFactor) == "number" and varioFactor > 0.5 and varioFactor < 1.8) and varioFactor or 1.0
+  local vf = (type(varioFactor) == "number" and varioFactor >= 0.5 and varioFactor <= 1.8) and varioFactor or 1.0
   return varioRaw * vf + (tekCorr or 0)
 end
 
--- Lernt den Vario-Faktor aus Baro-Hoehenaenderung (dh) vs. integriertem Vario (intVario) im Gleitflug.
--- Schuetzt vor Ausreissern durch Mindest-Hoehenverlust (>= 30 m) und enge Plausibilitaetsgrenzen (0.7..1.4).
+-- Lernt den Vario-Faktor aus Baro-Hoehenaenderung (dh) vs. integriertem Vario (intVario), z.B. im Einflug-Steigflug.
+-- Schuetzt vor Ausreissern durch Mindest-Hoehenaenderung (>= 30 m) und Plausibilitaetsgrenzen (0.7..1.4).
 function MM_TEK.estimateVarioFactor(dhMeters, integratedVarioMeters)
   if type(dhMeters) ~= "number" or type(integratedVarioMeters) ~= "number" then return nil end
   if math.abs(dhMeters) < 30 or math.abs(integratedVarioMeters) < 20 then return nil end
@@ -292,7 +334,97 @@ function MM_TEK.estimateVarioFactor(dhMeters, integratedVarioMeters)
   return f
 end
 -- <<< END shared/tek.lua
-  return { active = MM_ACTIVE, igctime = MM_IGCTIME, alt = MM_ALT, density = MM_DENSITY, tek = MM_TEK, DEV_TEST = false }
+-- >>> BEGIN shared/polsel.lua
+-- Shared Module: polsel.lua
+-- Welche Polare pro Modell gilt: App-Polare (scripts/maccready/polaren.lua, schreibt der MM Flight Analyzer bei jedem
+-- Anschliessen neu) oder die Messung des Widgets Polarflug (polaren_flug.lua). Die Wahl steht in polarwahl.lua
+-- ({["Modell"] = "flug"}; ohne Eintrag gilt die App) und wird in SkyNavigator oder Sollfahrt gesetzt. Das
+-- Leergewicht (mass) kommt immer aus dem Eintrag der App.
+local MM_POLSEL = {}
+
+MM_POLSEL.FLUG = {"/scripts/maccready/polaren_flug.lua", "scripts/maccready/polaren_flug.lua", "../maccready/polaren_flug.lua"}
+MM_POLSEL.WAHL = {"/scripts/maccready/polarwahl.lua", "scripts/maccready/polarwahl.lua", "../maccready/polarwahl.lua"}
+
+function MM_POLSEL.norm(x) return (tostring(x):lower():gsub("^%s+", ""):gsub("%s+$", "")) end
+
+-- Lua-Tabellen-Datei lesen (erster Pfad, der geht). Liefert Tabelle und Pfad oder nil.
+function MM_POLSEL.load(paths)
+  for _, path in ipairs(paths) do
+    local chunk
+    if loadfile then
+      local ok, c = pcall(loadfile, path, "t", {})
+      if ok and type(c) == "function" then chunk = c end
+    end
+    if not chunk and io and io.open and load then
+      local okOpen, f = pcall(io.open, path, "r")
+      if okOpen and f then
+        local okRead, text = pcall(f.read, f, "*a")
+        pcall(f.close, f)
+        if okRead and type(text) == "string" then
+          local okLoad, c = pcall(load, text, "=" .. path, "t", {})
+          if okLoad and type(c) == "function" then chunk = c end
+        end
+      end
+    end
+    if chunk then
+      local ok, t = pcall(chunk)
+      if ok and type(t) == "table" then return t, path end
+    end
+  end
+  return nil
+end
+
+-- Wahl fuer das Modell: "flug" oder "app"
+function MM_POLSEL.sel(name)
+  local t = MM_POLSEL.load(MM_POLSEL.WAHL)
+  if type(t) ~= "table" or not name then return "app" end
+  local want = MM_POLSEL.norm(name)
+  for k, x in pairs(t) do
+    if type(k) == "string" and MM_POLSEL.norm(k) == want then return x == "flug" and "flug" or "app" end
+  end
+  return "app"
+end
+
+-- Wahl fuer das Modell schreiben (andere Modelle bleiben). true, wenn geschrieben.
+function MM_POLSEL.setSel(name, v)
+  if not name then return false end
+  local t, path = MM_POLSEL.load(MM_POLSEL.WAHL)
+  t = type(t) == "table" and t or {}
+  local want, drop = MM_POLSEL.norm(name), {}
+  for k in pairs(t) do if type(k) == "string" and MM_POLSEL.norm(k) == want then drop[#drop + 1] = k end end
+  for _, k in ipairs(drop) do t[k] = nil end
+  t[name] = (v == "flug") and "flug" or "app"
+  local keys = {}
+  for k, x in pairs(t) do if type(k) == "string" and (x == "flug" or x == "app") then keys[#keys + 1] = k end end
+  table.sort(keys)
+  local out = {"-- Welche Polare pro Modell gilt: \"app\" = polaren.lua (MM Flight Analyzer), \"flug\" = polaren_flug.lua (Widget Polarflug)\n-- Gesetzt in der Konfiguration von SkyNavigator oder Sollfahrt.\nreturn {\n"}
+  for _, k in ipairs(keys) do out[#out + 1] = string.format("  [%q] = %q,\n", k, t[k]) end
+  out[#out + 1] = "}\n"
+  if not (io and io.open) then return false end
+  for _, pth in ipairs(path and {path} or MM_POLSEL.WAHL) do
+    local okO, f = pcall(io.open, pth, "w")
+    if okO and f then
+      local okW = pcall(f.write, f, table.concat(out))
+      pcall(f.close, f)
+      if okW then return true end
+    end
+  end
+  return false
+end
+
+-- Gueltiger Eintrag: bei Wahl "flug" und vorhandener Messung eine Kopie der Messung mit dem Leergewicht der App.
+-- Liefert Eintrag und "flug" oder "app".
+function MM_POLSEL.pick(appEntry, flugEntry, sel)
+  if sel == "flug" and type(flugEntry) == "table" then
+    local c = {}
+    for k, v in pairs(flugEntry) do c[k] = v end
+    c.mass = appEntry and appEntry.mass or c.mass
+    return c, "flug"
+  end
+  return appEntry, "app"
+end
+-- <<< END shared/polsel.lua
+  return { active = MM_ACTIVE, igctime = MM_IGCTIME, alt = MM_ALT, density = MM_DENSITY, tek = MM_TEK, polsel = MM_POLSEL, DEV_TEST = false }
 end)()
 --
 -- Die Aufgaben (Dreiecke) kommen aus dem MM Flight Analyzer, Tab "SkyNavigator": Die App schreibt
@@ -315,7 +447,8 @@ end)()
 --   Schnitt = Anzahl Dreiecke * Umfang / (letztes Ziel - Start), Umfang = dTP * (2 + 2*sqrt(2)).
 --
 -- Seiten (je Seite ein Schalter mit Stellung in der Konfiguration; Tippen auf die Kopfzeile geht
--- auch): START, GLEITEN, THERMIK, AUSWERTUNG. Laufende Toene (Sollfahrt, Start, Vario) kommen nur fuer die angezeigte
+-- auch): START, GLEITEN, THERMIK, AUSWERTUNG; dazu CHECK (1.56) vor dem Flug: Version, GPS, Aufgabe, Polare, Korrekturen,
+-- Sensoren und Ton auf einen Blick, erscheint nach dem Einschalten und geht beim Abheben weg. Laufende Toene (Sollfahrt, Start, Vario) kommen nur fuer die angezeigte
 -- Seite. Varioton (wie XCSoar): Seite Thermik, beim Kreisen auf allen Seiten, auf Gleiten statt Sollfahrt bei Netto > MC. Wendeton, Start, Sektor und Ziel kommen immer, auch wenn am Sender ein anderer Bildschirm offen ist.
 -- Beim Start sagt das Widget "Einflug OK" bzw. "<n> Strafpunkte" (audio/einflug_ok.wav, strafpunkte.wav, Zahl vom Sender).
 --
@@ -346,8 +479,8 @@ local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
 local PI, TWO_PI = math.pi, 2 * math.pi
 
 local P_OVER, P_START, P_GLIDE, P_THERM, P_EVAL = 1, 2, 3, 4, 5
-local PAGE_NAMES = {"ÜBERSICHT", "START", "GLEITEN", "THERMIK", "WERTUNG"}
-local PAGE_SHORT = {"ÜBER", "START", "GLEIT", "THERM", "WERT"}
+local PAGE_NAMES = {"ÜBERSICHT", "START", "GLEITEN", "THERMIK", "WERTUNG", "CHECK"}   -- 6 = vor dem Flug (BAL.PC, 1.56)
+local PAGE_SHORT = {"ÜBER", "START", "GLEIT", "THERM", "WERT", "CHECK"}
 local S_IDLE, S_ARMED, S_STARTED, S_STOPPED = 0, 1, 2, 3
 
 local TASK_PATHS = {"/scripts/skynav/aufgaben.lua", "scripts/skynav/aufgaben.lua", "aufgaben.lua"}
@@ -1526,6 +1659,7 @@ local function resetFlight(w)
   w.rz, w.rzPh = nil, nil -- w.rzTap (MC ZEIT gewaehlt) bleibt: die Wahl des Piloten gilt weiter
   w.evalScroll = 0
   w.msg, w.msgT = nil, nil
+  w.pre, w.preBase = true, nil                  -- 1.56: Seite CHECK, bis geflogen oder umgeschaltet wird
 end
 
 local function create()
@@ -1706,6 +1840,12 @@ function BAL.polar(w)
   w.polar = e and polarFromAbc(e.a, e.b, e.c, e.vMin, e.vMax, fac, w.bugs / 100) or nil
 end
 
+-- 1.57 Polare waehlen (Christoph 01.12.2026): App-Polare (polaren.lua, schreibt die App bei jedem Anschliessen
+-- neu) oder Messung des Widgets Polarflug (polaren_flug.lua). Die Wahl gilt pro Modell und steht in
+-- polarwahl.lua ({["Modell"] = "flug"}; ohne Eintrag gilt die App), Sollfahrt liest dieselbe Wahl. Das
+-- Leergewicht (mass) kommt immer aus dem Eintrag der App.
+BAL.POL = BAL.MM.polsel          -- V2: Wahl/Pfade/Uebernahme im gemeinsamen Modul shared/polsel.lua (auch Sollfahrt)
+
 local function refreshPolar(w, now, force)
   local name = currentModelName()
   if name ~= w.modelName or not w.radii then w.modelName = name; loadRadii(w) end
@@ -1717,6 +1857,15 @@ local function refreshPolar(w, now, force)
   w.polarModel, w.polarT = name, now
   local all = loadLuaTable(POLAR_PATHS)
   local e = all and findByName(all, name or "")
+  w.polApp = e
+  -- 1.57 Wahl und Messung nur am Boden oder beim Modellwechsel neu lesen (im Flug kostet jede Datei)
+  if not w.flying or force or w.polSelModel ~= name then
+    w.polSelModel = name
+    w.polSel = BAL.POL.sel(name)
+    local fl = loadLuaTable(BAL.POL.FLUG)
+    w.polFlug = fl and findByName(fl, name or "") or nil
+  end
+  e, w.polUsed = BAL.POL.pick(e, w.polFlug, w.polSel)
   w.polarE = e
   BAL.polar(w)
 end
@@ -1777,24 +1926,9 @@ BAL.TK = {}
 function BAL.TK.on(w, k)
   return w.korrV ~= nil and w.snKorrK ~= nil and w.snKorrK[k] and w.snFound ~= nil and w[k] == w.snFound[k]
 end
-function BAL.TK.step(w, dt, tasRaw)
-  local s = w.tk
-  if not s then s = {acc = 0, ri = 0, r = {}}; w.tk = s end
-  s.acc = s.acc + dt
-  if s.acc >= 0.1 then
-    s.acc = s.acc - 0.1
-    if s.acc > 0.1 then s.acc = 0 end
-    local Es0 = s.Es
-    s.Es = lpf(s.Es, tasRaw * tasRaw / 19.62, 0.1, 0.25)
-    s.ri = s.ri % 16 + 1
-    s.r[s.ri] = Es0 and (s.Es - Es0) / 0.1 or 0
-  end
-end
-function BAL.TK.corr(w)
-  local s, K = w.tk, w.korrV
-  if not (s and K and s.ri > 0) then return 0 end
-  return K.tekX / 1000 * (s.r[(s.ri - K.tekLag - 1) % 16 + 1] or 0)
-end
+-- V2: Rechnung im gemeinsamen Modul shared/tek.lua (auch Polarflug)
+function BAL.TK.step(w, dt, tasRaw) BAL.MM.tek.step(w, dt, tasRaw) end
+function BAL.TK.corr(w) return BAL.MM.tek.corr(w, w.korrV) end
 
 function BAL.AS.read(w, now)
   -- 1.50: eigener Zeitschritt (laeuft auch in den leichten Aufrufen der Lastbremse)
@@ -1869,7 +2003,7 @@ BAL.SN = {
     crsSrc   = {dev = "frgps", lbl = "Kurs",     ids = {0x0840}, names = {"GPS-Kurs", "GPS Course", "Hdg"}},  -- 1.40: nicht beim SM-Logger
     relAlt   = {dev = "baro",  lbl = "Höhe",     ids = {0x0100}, names = {"Altitude", "Flughöhe", "Höhe"}},
     vario    = {dev = "baro",  lbl = "Vario",    ids = {0x0110}, names = {"Steigr. Vario", "VSpeed", "Vario"}, korr = "TEK korr."},
-    airSrc   = {dev = "sm",    lbl = "Fahrt",    ids = {0x0A00}, names = {"Airspeed", "ASpd"}, korr = "Fahrt korr."},
+    airSrc   = {dev = "sm",    lbl = "Fahrt",    ids = {0x0A00}, names = {"Airspeed", "ASpd", "Fluggeschw.", "Fluggeschwindigkeit", "Air Speed"}, korr = "Fahrt korr."},
     bankSrc  = {dev = "stabi", lbl = "Querlage", names = {"R.Winkel", "R.Angle", "Roll", "Rollwinkel"}},
     pitchSrc = {dev = "stabi", lbl = "Nick",     names = {"P.Winkel", "P.Angle", "Pitch", "Nickwinkel"}},
     accZSrc  = {dev = "acc",   lbl = "AccZ",     ids = {0x0720}, names = {"AccZ", "Acc Z"}},
@@ -1924,27 +2058,12 @@ end
 function BAL.SN.korrFile(w)
   -- 1.50: Werte gleich mitlesen (tekX, tekLag in 0.1 s, airK in Promille); SkyNav korrigiert selbst (BAL.TK),
   -- das Widget TEK-Kalibrierung braucht es nur noch zum Kalibrieren (Christoph 20.11.2026)
+  -- V2: Lesen im gemeinsamen Modul shared/tek.lua (gleich wie Polarflug)
   if w then w.korrV = nil end
-  if not (io and io.open) then return false end
-  local name = "korrektur_" .. tostring(currentModelName() or "Modell"):gsub("[^%w%-_]", "_") .. ".txt"
-  for _, d in ipairs(BAL.SN.KORR_DIRS) do
-    local ok, f = pcall(io.open, d .. name, "r")
-    if ok and f then
-      local okR, text = pcall(f.read, f, "*a")
-      pcall(f.close, f)
-      text = okR and tostring(text or "") or ""
-      local r = {}
-      local a, b = text:match("^(%-?%d+);(%d+)")
-      if a then r.tekX, r.tekLag = a, b end
-      for k, v in text:gmatch("([%w]+)=([^\r\n]*)") do r[k] = v end
-      if w then
-        w.korrV = {tekX = clamp(tonumber(r.tekX) or 0, -500, 500), tekLag = clamp(tonumber(r.tekLag) or 0, 0, 15),
-          airK = clamp(tonumber(r.airK) or 1000, 500, 2000), varioFactor = clamp(tonumber(r.varioFactor) or 1, 0.5, 1.8)}
-      end
-      return true
-    end
-  end
-  return false
+  local K = BAL.MM.tek.read(currentModelName(), BAL.SN.KORR_DIRS)
+  if not K then return false end
+  if w then w.korrV = K end
+  return true
 end
 
 function BAL.SN.wanted(w, R)
@@ -2270,6 +2389,7 @@ local function assess(w, f, now)
   -- Flug erkennen
   if not w.flying and f.v3d > 20 and f.agl > 20 then
     w.flying, w.takeoffT = true, now
+    if w.manual == BAL.PC then w.manual = nil end            -- 1.56: Seite CHECK geht beim Abheben weg
     if T then igcOpen(w, f) end
   end
   if w.flying and f.agl < 20 and f.v3d < 5 then
@@ -4473,7 +4593,18 @@ local function wakeup(w, lite)
   igcStep(w)
   BAL.TM.mark("e")
 
+  if w.pre and w.preBase then w.page = w.preBase end      -- 1.56: Schalter/Automatik sehen die Seite darunter
   w.page = pageFromSwitch(w, now)
+  -- 1.56 Seite CHECK vor dem Flug: bleibt, bis abgehoben, scharf gestellt oder ein Seitenschalter umgelegt wird
+  if w.pre then
+    if w.preBase == nil then w.preBase = w.page end
+    if w.flying or w.state ~= S_IDLE or w.page ~= w.preBase then
+      w.pre = false
+      if w.page == BAL.PC then w.page = P_OVER end
+      if w.manual == BAL.PC then w.manual = nil end
+    else w.page = BAL.PC end
+  elseif w.page == BAL.PC and w.flying and w.manual ~= BAL.PC then w.page = P_OVER end
+  if w.page == BAL.PC then BAL.PRE.collect(w, now) end
   -- Schwere Rechnung nur bei neuem GPS-Fix (oder Seitenwechsel) und nur fuer die sichtbare Seite.
   -- Wertung, IGC, Ereignistoene, Kreiserkennung und Netto laufen immer.
   local pg = w.page
@@ -6349,6 +6480,320 @@ local function paintEval(w, W, H, top)
   drawT(w.resetBox.x, w.resetBox.y + 2, bw, armed and "NOCHMAL = NEU" or "NEUER FLUG", FONT_S, C_WHITE, "c")
 end
 
+-- ---------------------------------------------------------------- Seite CHECK (vor dem Flug, 1.56)
+-- Christoph 01.12.2026: Vor dem Start sicher sehen, dass Polare, Korrekturen, Aufgabe, GPS und Sensoren stimmen.
+-- Die Seite erscheint nach dem Einschalten und nach "Neuer Flug", solange nicht geflogen wird (w.pre). Sie geht
+-- weg beim Abheben, beim Scharfstellen, wenn ein Seitenschalter umgelegt wird oder bei Tippen auf einen anderen
+-- Reiter; der Reiter CHECK holt sie jederzeit zurueck. Die Zeilen rechnet BAL.PRE.collect im wakeup (hoechstens
+-- jede Sekunde, nur wenn die Seite offen ist), das Zeichnen gibt nur Texte aus.
+BAL.PC = 6
+BAL.PRE = {}
+
+-- polaren.lua neu lesen (alle 30 s, nur auf dieser Seite): Eintrag des Modells, Schluessel und wer die Datei
+-- zuletzt geschrieben hat (Kopfzeile der App bzw. des Widgets Polarflug)
+function BAL.PRE.polarFile(w, now)
+  local P = w.pcPol
+  if P and now - P.t < 30 and P.model == w.modelName then return P end
+  P = {t = now, model = w.modelName}
+  w.pcPol = P
+  local all, path = loadLuaTable(POLAR_PATHS)
+  P.path = path
+  if type(all) == "table" then
+    local e, key = findByName(all, w.modelName or "")
+    P.key, P.n = key, 0
+    local keys = {}
+    for k, v in pairs(all) do
+      if type(k) == "string" and type(v) == "table" then P.n = P.n + 1; keys[#keys + 1] = k end
+    end
+    table.sort(keys)
+    P.keys = table.concat(keys, ", ", 1, math.min(#keys, 4)) .. (#keys > 4 and " ..." or "")
+    P.e = e
+  end
+  if path and io and io.open then
+    local ok, f = pcall(io.open, path, "r")
+    if ok and f then
+      local okR, s = pcall(f.read, f, 600)
+      pcall(f.close, f)
+      s = okR and type(s) == "string" and s or ""
+      local ts = s:match("geschrieben (%d+%-%d+%-%d+ %d+:%d+)")
+      local pk = s:match("%-%- ([^\r\n]-): Widget Polarflug")
+      if ts then P.who = "App " .. ts
+      elseif pk then P.who = "Polarflug (zuletzt " .. pk .. ")"; P.pfKey = pk
+      else P.who = "unbekannt" end
+    end
+  end
+  return P
+end
+
+function BAL.PRE.add(B, text, color) B.lines[#B.lines + 1] = {text, color} end
+
+-- Status eines Blocks: 0 ok, 1 Warnung, 2 Fehler
+function BAL.PRE.st(B, s) if s > B.s then B.s = s end end
+
+-- 1.57.1: geschuetzt aufrufen; ein Fehler steht dann auf der Seite statt einer leeren Seite
+function BAL.PRE.collect(w, now)
+  if w.pcT and now - w.pcT < 1 and now >= w.pcT then return end
+  w.pcT = now
+  local ok, err = pcall(BAL.PRE.collect0, w, now)
+  w.pcErr = not ok and tostring(err) or nil
+end
+
+function BAL.PRE.collect0(w, now)
+  if C_WHITE == nil then colors() end                 -- Farben werden sonst erst beim ersten Bild gerechnet
+  if not w.tasksT then refreshTasks(w, now, true) end   -- 1.57.1: auch ohne wakeup (Simulator angehalten)
+  if not w.polarT then refreshPolar(w, now, true) end
+  local pcAdd, pcState = BAL.PRE.add, BAL.PRE.st
+  local out = {}
+  local function block(title)
+    local B = {title = title, s = 0, lines = {}}
+    out[#out + 1] = B
+    return B
+  end
+  local name = currentModelName() or w.modelName or "?"
+  -- GPS
+  local B = block("GPS")
+  local sats = readNumber(w.satSrc)
+  if not validSource(w.gps) then pcAdd(B, "keine GPS-Quelle", C_RED); pcState(B, 2)
+  elseif not w.gpsOk then pcAdd(B, "kein Signal vom GPS", C_RED); pcState(B, 2)
+  else
+    local st = "Position kommt"
+    if sats then st = string.format("%d Satelliten", math.floor(sats + 0.5)) end
+    local bad = sats and sats < 6
+    pcAdd(B, st .. (bad and "  (zu wenig)" or ""), bad and C_ORANGE or C_GREEN)
+    if bad then pcState(B, 1) end
+  end
+  local f = w.cur
+  if f and w.task and w.altMode ~= 2 then
+    local agl = f.agl or 0
+    local off = math.abs(agl) > 15
+    pcAdd(B, string.format("Höhe über Platz %+d m (Platz %d m)", math.floor(agl + 0.5), math.floor(w.task.elev + 0.5)), off and C_ORANGE or C_WHITE)
+    if off then pcAdd(B, "Platzhöhe der Aufgabe prüfen", C_ORANGE); pcState(B, 1) end
+  elseif f and w.altMode == 2 then
+    pcAdd(B, string.format("Höhe (Sensor) %+d m", math.floor((f.agl or 0) + 0.5)), C_WHITE)
+  end
+  pcAdd(B, gpsClock(w) and "Uhr vom GPS" or "Uhr vom Sender (*)", gpsClock(w) and C_DIM or C_ORANGE)
+  -- Aufgabe
+  B = block("AUFGABE")
+  local T = w.task
+  if not T then
+    pcAdd(B, w.tasksFound and "keine Aufgabe gewählt" or "keine Aufgaben auf dem Sender", C_RED); pcState(B, 2)
+  else
+    pcAdd(B, T.name .. (T.cls ~= "" and ("  " .. T.cls) or "") .. (T.feld and "  (Code)" or "  (App)"), C_WHITE)
+    pcAdd(B, string.format("%d m  Arbeitszeit %d min  max %d m", math.floor(T.dist + 0.5), math.floor(T.work + 0.5), math.floor(T.maxAlt + 0.5)), C_DIM)
+    local a, b, src = slotWindow(w)
+    if a then
+      local off = (w.utcOffset or 0) * 60
+      local la, lb = (a + off) % 86400, (b - 59 + off) % 86400
+      local now2 = utcNow(w)
+      local txt = string.format("Fenster %02d:%02d-%02d:%02d (%s)", la // 3600, la // 60 % 60, lb // 3600, lb // 60 % 60,
+        src == "sender" and "Sender" or src == "hand" and "von Hand" or "Aufgabe")
+      local col = C_WHITE
+      if now2 < a then txt = txt .. "  in " .. fmtMS(a - now2)
+      elseif now2 <= b then txt, col = txt .. "  offen", C_GREEN
+      else txt, col = txt .. "  vorbei", C_ORANGE; pcState(B, 1) end
+      pcAdd(B, txt, col)
+    else
+      pcAdd(B, "kein Startfenster", C_ORANGE); pcState(B, 1)
+    end
+  end
+  -- Polare (1.57: App oder Polarflug-Messung, Wahl pro Modell in der Konfiguration)
+  B = block("POLARE")
+  local P = BAL.PRE.polarFile(w, now)
+  local p = w.polar
+  local ef = w.polFlug
+  local fdate = ""
+  if ef then
+    local y, mo, d = tostring(ef.at or ""):match("^(%d+)-(%d+)-(%d+)$")
+    fdate = (d and (d .. "." .. mo .. ". ") or "") .. (type(ef.n) == "number" and string.format("(%d Pkt)", ef.n) or "")
+  end
+  if w.polUsed == "flug" then
+    pcAdd(B, "Polarflug-Messung " .. fdate, C_GREEN)
+  elseif w.polSel == "flug" then
+    pcAdd(B, "Messung gewählt, fehlt: App gilt", C_RED); pcState(B, 2)
+  end
+  if w.polUsed ~= "flug" then
+    if not P.path then pcAdd(B, "polaren.lua fehlt", C_RED); pcState(B, 2)
+    elseif not P.key then
+      pcAdd(B, "kein Eintrag für \"" .. name .. "\"", C_RED); pcState(B, 2)
+      pcAdd(B, "in der Datei: " .. (P.keys ~= "" and P.keys or "nichts"), C_WHITE)
+    else
+      local e = P.e or {}
+      pcAdd(B, "App: " .. P.key .. (type(e.ver) == "number" and string.format("  Version %d", e.ver) or "") .. (type(e.fix) == "string" and e.fix ~= "" and ("  " .. e.fix) or ""), C_GREEN)
+    end
+  end
+  if not p then
+    if P.key or w.polUsed == "flug" then pcAdd(B, "Polare unbrauchbar", C_RED); pcState(B, 2) end
+  else
+    -- geringstes Sinken und beste Gleitzahl (fuer das aktuelle Gewicht)
+    local vs = clamp(p.vms, p.vmin, p.vmax)
+    local vb = clamp(math.sqrt(p.C / p.A), p.vmin, p.vmax)
+    local sb = p.A * vb * vb + p.B * vb + p.C
+    pcAdd(B, string.format("Sinken %.2f m/s bei %d km/h", p.A * vs * vs + p.B * vs + p.C, math.floor(vs * KMH + 0.5)), C_WHITE)
+    pcAdd(B, string.format("Gleitzahl %.0f bei %d, gültig %d-%d km/h", sb > 0 and vb / sb or 0, math.floor(vb * KMH + 0.5),
+      math.floor(p.vmin * KMH + 0.5), math.floor(p.vmax * KMH + 0.5)), C_WHITE)
+    local m0 = w.polarMass
+    if m0 then
+      pcAdd(B, string.format("Leergewicht %.1f kg + Ballast %.1f = %.1f kg", m0, w.balKg or 0, m0 + (w.balKg or 0)), C_WHITE)
+    elseif (w.balMax or 0) > 0 then
+      pcAdd(B, "Leergewicht fehlt: Ballast nur über %", C_ORANGE); pcState(B, 1)
+    else
+      pcAdd(B, string.format("ohne Leergewicht, Gewicht %d %%", w.ballast or 100), C_DIM)
+    end
+  end
+  if w.polUsed ~= "flug" and ef then pcAdd(B, "Messung " .. fdate .. " da, nicht gewählt", C_DIM)
+  elseif P.who then pcAdd(B, "App-Datei: " .. P.who .. ((w.bugs or 0) > 0 and string.format("  Mücken +%d %%", w.bugs) or ""), C_DIM) end
+  -- Korrekturen (TEK-Kalibrierung)
+  B = block("KORREKTUR")
+  local K = w.korrV
+  local fname = "korrektur_" .. tostring(currentModelName() or "Modell"):gsub("[^%w%-_]", "_") .. ".txt"
+  if (w.devMain or 0) ~= 1 then
+    pcAdd(B, "aus: nur mit Sensor-Gerät SM GPS-Logger 3", C_ORANGE); pcState(B, 1)
+    if w.snKorr == nil then BAL.SN.korrFile(w); K = w.korrV end
+    if K then pcAdd(B, fname .. " wäre da", C_DIM) end
+  elseif not K then
+    pcAdd(B, "keine Datei für dieses Modell", C_ORANGE); pcState(B, 1)
+    pcAdd(B, "erwartet: tekkal/" .. fname, C_WHITE)
+  else
+    pcAdd(B, string.format("Fahrt x%.3f   TEK %+.1f %%  (%.1f s)", K.airK / 1000, K.tekX / 10, K.tekLag / 10), C_WHITE)
+    local function st(k, lbl)
+      if BAL.TK.on(w, k) then return lbl .. " aktiv", 0 end
+      if w.man and BAL.SN.isSet(w.man[k]) then return lbl .. " AUS (Quelle von Hand)", 2 end
+      return lbl .. " AUS (Sensor fehlt)", 2
+    end
+    local t1, s1 = st("vario", "TEK")
+    local t2, s2 = st("airSrc", "Fahrt")
+    pcAdd(B, t1 .. ",  " .. t2, (s1 + s2 > 0) and C_RED or C_GREEN)
+    pcState(B, math.max(s1, s2))
+  end
+  -- Sensoren
+  B = block("SENSOREN")
+  local dm = w.devMain or 0
+  pcAdd(B, (dm == 1 and "SM GPS-Logger 3" or dm == 2 and "FrSky Vario" or "Quellen von Hand") .. (w.devStabi and " + Stabi" or ""), C_WHITE)
+  if BAL.SN.on(w) then
+    -- ohne GPS, Hoehe, Vario (und beim Logger Fahrt) geht es nicht; der Rest ist Zugabe
+    local miss, opt = {}, {}
+    for _, k in ipairs(BAL.SN.KEYS) do
+      local R = BAL.SN.ROLE[k]
+      if BAL.SN.wanted(w, R) and not BAL.SN.isSet(w[k]) and k ~= "satSrc" and k ~= "crsSrc" and k ~= "gpsSpd" then
+        local core = k == "gps" or k == "vario" or (k == "airSrc" and dm == 1) or (k == "gpsAlt" and w.altMode ~= 2)
+        if core then miss[#miss + 1] = R.lbl else opt[#opt + 1] = R.lbl end
+      end
+    end
+    if #miss > 0 then pcAdd(B, "FEHLT: " .. table.concat(miss, ", "), C_RED); pcState(B, 2) end
+    if #opt > 0 then pcAdd(B, "nicht da: " .. table.concat(opt, ", "), C_DIM) end
+  end
+  local vtxt = w.varioRaw and string.format("Vario %+.1f m/s", w.varioRaw) or "Vario --"
+  if not w.varioRaw then pcState(B, 1) end
+  local atxt = ""
+  if validSource(w.airSrc) then atxt = w.asTas and string.format("   Fahrt %d km/h", math.floor(w.asTas * KMH + 0.5)) or "   Fahrt --" end
+  pcAdd(B, vtxt .. atxt, w.varioRaw and C_WHITE or C_ORANGE)
+  -- Einstellungen am Sender
+  B = block("TON UND MC")
+  local snd = w.sound and not (validSource(w.soundSw) and (readNumber(w.soundSw) or 0) <= 0)
+  pcAdd(B, (snd and "Ton an" or "Ton AUS") .. "   Varioton " .. (not w.varioTone and "aus" or w.vtDev == 2 and "Ethos-Vario" or "Widget"), snd and C_WHITE or C_ORANGE)
+  if not snd then pcState(B, 1) end
+  pcAdd(B, string.format("MC %.1f%s   ARM %s", w.mcValue or 0, (w.rzOn ~= false and not w.rzMan) and " (Zeit)" or "",
+    validSource(w.armSw) and "Schalter" or "Tippen"), C_WHITE)
+  local rd = w.radii and w.radii[w.modelName or "?"]
+  pcAdd(B, rd and rd.all and string.format("Wenderadius %d m gelernt", math.floor(rd.all + 0.5)) or "Wenderadius noch nicht gelernt", C_DIM)
+  -- Gesamturteil
+  local worst, n = 0, 0
+  for _, b in ipairs(out) do if b.s > worst then worst = b.s end; if b.s > 0 then n = n + 1 end end
+  w.pc = {blocks = out, worst = worst, n = n, model = name}
+end
+
+function BAL.PRE.paint(w, W, H, top)
+  -- 1.57.1 (Christoph 01.12.2026, Simulator ohne laufenden Log): ohne wakeup blieb die Seite bei "...". Darum
+  -- rechnet das Zeichnen die Zeilen selbst, wenn sie fehlen oder alt sind (Wakeup laeuft nicht).
+  if not w.pc or not w.pcT or os.clock() - w.pcT > 2 or os.clock() < w.pcT then
+    w.pcT = nil
+    BAL.PRE.collect(w, os.clock())
+  end
+  local pc = w.pc
+  local m = 6
+  local y = top
+  local head, hc
+  if not pc then head, hc = "...", C_DIM
+  elseif pc.worst == 0 then head, hc = "BEREIT", C_GREEN
+  else head, hc = string.format("%d %s PRÜFEN", pc.n, pc.n == 1 and "PUNKT" or "PUNKTE"), pc.worst == 2 and C_RED or C_ORANGE end
+  -- 1.57.2 (Christoph 01.12.2026, X20S-Simulator 784x316): alles muss ueber der Reiterleiste Platz haben. Stufen:
+  -- Schrift S, sonst XS, sonst XS ohne die grauen Zusatzzeilen; reicht auch das nicht, wird pro Block gekuerzt.
+  local avail = H - y
+  local hf = avail < 330 and FONT_STD or F_L
+  local thS = textH(FONT_S)
+  local h1 = drawT(m, y, W * 0.5, head, hf, hc, "l")
+  drawT(W * 0.35, y + (h1 - thS) / 2, W * 0.65 - m, "SkyNavigator " .. VERSION .. "   " .. tostring(pc and pc.model or ""), FONT_S, C_WHITE, "r")
+  y = y + h1 + 2
+  if w.pcErr then drawT(m, y, W - 2 * m, "Fehler: " .. w.pcErr, FONT_XS, C_RED, "l"); y = y + textH(FONT_XS) + 2 end
+  if not pc then return end
+  local cols = SMALL and 1 or 2
+  local cw = (W - m * (cols + 1)) / cols
+  local nb = #pc.blocks
+  local nrows = (nb + cols - 1) // cols
+  local room = H - y - 2
+  local function need(th, dim)
+    local sum = 0
+    for r = 1, nrows do
+      local mx = 0
+      for c = 1, cols do
+        local B = pc.blocks[(r - 1) * cols + c]
+        if B then
+          local n = 1
+          for _, L in ipairs(B.lines) do if dim or L[2] ~= C_DIM then n = n + 1 end end
+          if n > mx then mx = n end
+        end
+      end
+      sum = sum + mx * th + 4
+    end
+    return sum
+  end
+  local font, dim = FONT_S, true
+  if need(thS, true) > room then
+    font = FONT_XS
+    if need(textH(FONT_XS), true) > room then dim = false end
+  end
+  local th = textH(font)
+  -- Reihen so hoch wie ihr laengster Block, der Rest gleich verteilt, nie ueber room hinaus
+  local ry, yy0 = {}, y
+  local extra = math.max(0, room - need(th, dim)) / nrows
+  for r = 1, nrows do
+    ry[r] = yy0
+    local mx = 0
+    for c = 1, cols do
+      local B = pc.blocks[(r - 1) * cols + c]
+      if B then
+        local n = 1
+        for _, L in ipairs(B.lines) do if dim or L[2] ~= C_DIM then n = n + 1 end end
+        if n > mx then mx = n end
+      end
+    end
+    yy0 = math.min(yy0 + mx * th + 4 + extra, y + room)
+  end
+  ry[nrows + 1] = y + room
+  local SC = {C_GREEN, C_ORANGE, C_RED}
+  for i, B in ipairs(pc.blocks) do
+    local c = (i - 1) % cols
+    local r = (i - 1) // cols + 1
+    local x0, y0 = m + c * (cw + m), ry[r]
+    local yEnd = math.min(ry[r + 1], y + room)
+    if y0 + th <= yEnd then
+      DRW.color(C_GRID)
+      rect(x0, y0, cw, 1)
+      DRW.color(SC[B.s + 1])
+      rect(x0, y0 + 2, 5, th)
+      drawT(x0 + 10, y0 + 2, cw - 10, B.title, font, SC[B.s + 1], "l")
+      local yy = y0 + 2 + th
+      for _, L in ipairs(B.lines) do
+        if dim or L[2] ~= C_DIM then
+          if yy + th > yEnd then break end
+          drawT(x0 + 10, yy, cw - 10, L[1], font, L[2], "l")
+          yy = yy + th
+        end
+      end
+    end
+  end
+end
+
 local function paint(w)
   DRW.c, DRW.f = nil, nil                -- Zustand von Ethos zwischen den Bildern unbekannt
   colors()
@@ -6365,6 +6810,7 @@ local function paint(w)
   elseif w.page == P_START then paintStart(w, W, H, top)
   elseif w.page == P_GLIDE then paintGlide(w, W, H, top)
   elseif w.page == P_THERM then paintTherm(w, W, H, top)
+  elseif w.page == BAL.PC then BAL.PRE.paint(w, W, H, top)
   else paintEval(w, W, H, top) end
   footerMsg(w, W, H, os.clock())
 end
@@ -6382,6 +6828,7 @@ local function eventHandler(w, category, value, x, y)
       local tabW = w.hdrBox.w / #PAGE_NAMES
       local p = clamp(math.floor(x / tabW) + 1, 1, #PAGE_NAMES)
       w.manual, w.manualFrom, w.page = p, w.autoTarget, p
+      w.pre = false                              -- 1.56: Reiter CHECK zeigt die Seite ueber w.manual
       lcd.invalidate(); return true
     end
     if inside(w.qlBox, x, y) then
@@ -6467,6 +6914,14 @@ local function configure(w)
     form.addChoiceField(l, nil, ch, function() return clamp(w.taskIdx, 0, #w.tasks) end, function(v)
       w.taskIdx = v; w.taskSig = nil; refreshTasks(w, os.clock(), true) end)
   end
+  -- 1.57 Polare pro Modell: App oder Messung Polarflug (polarwahl.lua)
+  refreshPolar(w, os.clock(), true)
+  l = form.addLine("Polare")
+  local pch = {{"App (polaren.lua)" .. (w.polApp and "" or " - fehlt"), 0}, {"Polarflug-Messung" .. (w.polFlug and (type(w.polFlug.at) == "string" and (" " .. w.polFlug.at) or "") or " - fehlt"), 1}}
+  form.addChoiceField(l, nil, pch, function() return w.polSel == "flug" and 1 or 0 end, function(v)
+    BAL.POL.setSel(currentModelName(), v == 1 and "flug" or "app")
+    w.polSelModel, w.pcPol = nil, nil
+    refreshPolar(w, os.clock(), true) end)
   -- Sensoren: Geraete waehlen, das Widget sucht die Quellen selbst (BAL.SN)
   if not w.man then BAL.SN.load(w) else BAL.SN.resolveAll(w) end
   local function rebuild()
@@ -6689,6 +7144,15 @@ local function init()
   if system.registerSource then
     system.registerSource({key = "SNVario", name = "SkyNav Vario", init = BAL.VO.init, wakeup = BAL.VO.wakeup})
   end
+  -- 1.58: Ab Ethos 26.2 gibt es system.registerSensor (FrSky-Beispiel lua/examples/custom-sensor). Es legt keinen
+  -- Sensor an und liefert keinen Wert, sondern beschreibt nur, wie Ethos eine AppID auslegt (Name, Einheit,
+  -- Dezimalen, Bereich). Darum bleibt der Weg von 1.31..1.51 (model.createSensor, value() in 0.01 m/s) unveraendert;
+  -- die Beschreibung sorgt nur dafuer, dass Ethos 26.2 den Sensor mit AppID 0x5FF0 von sich aus als m/s mit 2
+  -- Dezimalen kennt. Unter Ethos 1.6.8 (Christophs Sender) fehlt die Funktion, dort aendert sich nichts.
+  if system.registerSensor then
+    pcall(system.registerSensor, {appIdStart = BAL.VO.APPID, name = "SkyNav Vario",
+      unit = UNIT_METER_PER_SECOND, decimals = 2, min = -20, max = 20})
+  end
 end
 
 local M = {init = init}
@@ -6697,6 +7161,6 @@ M._test = {
   crossTrack = crossTrack, slotEpoch = slotEpoch, igcLat = igcLat, igcLon = igcLon, bRecord = bRecord, create = create, assess = assess,
   scoreOf = scoreOf, startCalc = startCalc, rz = RZ, angDiff = angDiff, bearingOf = bearingOf, toLocal = toLocal,
   slotWindow = slotWindow, refreshTasks = refreshTasks, rctLines = rctLines,
-  voInfo = BAL.VO.info, tmInfo = BAL.TM.info,
+  voInfo = BAL.VO.info, tmInfo = BAL.TM.info, polSel = BAL.POL.sel, polSetSel = BAL.POL.setSel,
 }
 return M
