@@ -58,46 +58,88 @@ end
 -- <<< END shared/density.lua
 -- >>> BEGIN shared/tek.lua
 -- Shared Module: tek.lua
--- Einheitliches Lesen/Schreiben von scripts/tekkal/korrektur_<Modell>.txt
--- inklusive gelerntem Vario-Faktor pro Modell (varioFactor, Standard 1.0).
+-- Einheitliches Lesen von scripts/tekkal/korrektur_<Modell>.txt und die TEK-/Fahrt-Korrektur daraus.
+-- Die Datei schreibt die TEK-Kalibrierung: Zeilen key=Wert, tekX in Promille, tekLag in 0.1-s-Schritten, airK in
+-- Promille (alt: erste Zeile "tekX;tekLag"), dazu der gelernte Vario-Faktor pro Modell (varioFactor, Standard 1.0).
+-- SkyNavigator und Polarflug korrigieren damit die rohen Logger-Sensoren selbst (gleich wie die Quellen
+-- "TEK korr." und "Fahrt korr." der TEK-Kalibrierung):
+--   TEK korr.  = Logger-TEK + tekX/1000 * d(TAS^2/2g)/dt (0.1-s-Raster, lpf 0.25 s, um tekLag Schritte verzoegert)
+--   Fahrt korr. = Logger-Fahrt * airK/1000
 local MM_TEK = {}
 
-function MM_TEK.parseCalibration(text)
-  local out = { airK = 1.0, airKind = 1, tekX = 0.0, tekLag = 0.0, varioFactor = 1.0, sensors = {} }
-  if type(text) ~= "string" then return out end
-  for line in text:gmatch("[^\r\n]+") do
-    local s = line:match("^%s*(.-)%s*$")
-    if s ~= "" and s:sub(1, 1) ~= "#" then
-      local k, v = s:match("^([%w_]+)%s*=%s*(.+)$")
-      if k and v then
-        local n = tonumber(v)
-        if k == "airK" and n and n > 0.5 and n < 1.8 then out.airK = n
-        elseif k == "airKind" and (n == 1 or n == 2) then out.airKind = n
-        elseif k == "tekX" and n and math.abs(n) <= 2.0 then out.tekX = n
-        elseif k == "tekLag" and n and n >= -1.0 and n <= 2.0 then out.tekLag = n
-        elseif k == "varioFactor" and n and n >= 0.5 and n <= 1.8 then out.varioFactor = n
-        else out.sensors[k] = v end
-      else
-        local a, b = s:match("^([%+%-]?%d+%.?%d*);([%+%-]?%d+%.?%d*)$")
-        if a and b then
-          out.tekX = tonumber(a) or 0
-          out.tekLag = tonumber(b) or 0
-        end
-      end
-    end
-  end
-  return out
+MM_TEK.DIRS = {"/scripts/tekkal/", "scripts/tekkal/", "../tekkal/"}
+
+function MM_TEK.clamp(x, lo, hi) if x < lo then return lo elseif x > hi then return hi end return x end
+
+function MM_TEK.fileName(model)
+  return "korrektur_" .. tostring(model or "Modell"):gsub("[^%w%-_]", "_") .. ".txt"
 end
 
--- Korrigiert das gemessene Vario um den gelernten Modell-Vario-Faktor und optional den TEK-Anteil.
+-- Rohwerte (Texte) der Datei: {tekX = "...", airK = "...", air = "Sensorname", ...}
+function MM_TEK.parseRaw(text)
+  text = tostring(text or "")
+  local r = {}
+  local a, b = text:match("^(%-?%d+);(%d+)")
+  if a then r.tekX, r.tekLag = a, b end
+  for k, v in text:gmatch("([%w]+)=([^\r\n]*)") do r[k] = v end
+  return r
+end
+
+-- Korrekturwerte, begrenzt: tekX -500..500 Promille, tekLag 0..15 Schritte, airK 500..2000 Promille, varioFactor 0.5..1.8
+function MM_TEK.values(r)
+  r = r or {}
+  return {tekX = MM_TEK.clamp(tonumber(r.tekX) or 0, -500, 500), tekLag = MM_TEK.clamp(tonumber(r.tekLag) or 0, 0, 15),
+    airK = MM_TEK.clamp(tonumber(r.airK) or 1000, 500, 2000), varioFactor = MM_TEK.clamp(tonumber(r.varioFactor) or 1, 0.5, 1.8)}
+end
+
+-- Datei des Modells lesen. Liefert Werte (MM_TEK.values), Rohwerte und Pfad, oder nil ohne Datei.
+function MM_TEK.read(model, dirs)
+  if not (io and io.open) then return nil end
+  local name = MM_TEK.fileName(model)
+  for _, d in ipairs(dirs or MM_TEK.DIRS) do
+    local ok, f = pcall(io.open, d .. name, "r")
+    if ok and f then
+      local okR, text = pcall(f.read, f, "*a")
+      pcall(f.close, f)
+      local raw = MM_TEK.parseRaw(okR and text or "")
+      return MM_TEK.values(raw), raw, d .. name
+    end
+  end
+  return nil
+end
+
+-- TEK-Korrektur: Aenderung der Bewegungsenergie aus der rohen wahren Fahrt (m/s) mitfuehren. Zustand in holder.tk.
+MM_TEK.A = 1 - math.exp(-0.1 / 0.25)          -- lpf 0.25 s im 0.1-s-Raster
+function MM_TEK.step(holder, dt, tasRaw)
+  local s = holder.tk
+  if not s then s = {acc = 0, ri = 0, r = {}}; holder.tk = s end
+  s.acc = s.acc + dt
+  if s.acc >= 0.1 then
+    s.acc = s.acc - 0.1
+    if s.acc > 0.1 then s.acc = 0 end
+    local Es0, e = s.Es, tasRaw * tasRaw / 19.62
+    s.Es = Es0 and (Es0 + MM_TEK.A * (e - Es0)) or e
+    s.ri = s.ri % 16 + 1
+    s.r[s.ri] = Es0 and (s.Es - Es0) / 0.1 or 0
+  end
+end
+
+-- Korrektur in m/s, die zum rohen TEK-Vario addiert wird (K = MM_TEK.values)
+function MM_TEK.corr(holder, K)
+  local s = holder.tk
+  if not (s and K and s.ri > 0) then return 0 end
+  return K.tekX / 1000 * (s.r[(s.ri - K.tekLag - 1) % 16 + 1] or 0)
+end
+
+-- Vario mit dem gelernten Vario-Faktor des Modells (nur Messung/Rechnung, der Vario-Ton bleibt roh)
 function MM_TEK.applyVario(varioRaw, varioFactor, tekCorr)
   if type(varioRaw) ~= "number" then return nil end
-  local vf = (type(varioFactor) == "number" and varioFactor > 0.5 and varioFactor < 1.8) and varioFactor or 1.0
+  local vf = (type(varioFactor) == "number" and varioFactor >= 0.5 and varioFactor <= 1.8) and varioFactor or 1.0
   return varioRaw * vf + (tekCorr or 0)
 end
 
--- Lernt den Vario-Faktor aus Baro-Hoehenaenderung (dh) vs. integriertem Vario (intVario) im Gleitflug.
--- Schuetzt vor Ausreissern durch Mindest-Hoehenverlust (>= 30 m) und enge Plausibilitaetsgrenzen (0.7..1.4).
+-- Lernt den Vario-Faktor aus Baro-Hoehenaenderung (dh) vs. integriertem Vario (intVario), z.B. im Einflug-Steigflug.
+-- Schuetzt vor Ausreissern durch Mindest-Hoehenaenderung (>= 30 m) und Plausibilitaetsgrenzen (0.7..1.4).
 function MM_TEK.estimateVarioFactor(dhMeters, integratedVarioMeters)
   if type(dhMeters) ~= "number" or type(integratedVarioMeters) ~= "number" then return nil end
   if math.abs(dhMeters) < 30 or math.abs(integratedVarioMeters) < 20 then return nil end
@@ -145,10 +187,10 @@ end
 -- Motor (1.3): Motor-Quelle (Gas/Schalter, laeuft ueber Schwelle) und/oder Vario am Anschlag (ab 8 m/s);
 --   bis 15 s danach (Ausgleiten nach dem Steigflug) zaehlen keine Kreise, Geraden und TEK-Werte. Die
 --   TEK-Werte laufen 2..4 s verzoegert in die Summen, damit der Motorbeginn vor dem Erkennen nicht mitzaehlt.
--- Bedienung (1.3): Ein Tippen ins Widget oeffnet bei Ethos das Widget-Menue, darum gehen Uebernehmen und
---   Neu beginnen ueber Schalter (Quellen in der Konfiguration, aktiv ueber 5 %, zaehlt beim Umlegen).
---   1.4: wahlweise nach der Landung automatisch uebernehmen (nach mind. 60 s Flug, 3 s am Boden; im Simulator
---   am Ende des Logs), fuer Simulator und Fluege ohne freien Schalter.
+-- Bedienung (1.9, Christoph 04.12.2026): Uebernehmen nur in der Konfiguration (Knopf UEBERNEHMEN) und nur am
+--   Boden, keine Schalter mehr (die Schalter von 1.3/1.4 und "nach der Landung automatisch" sind weg, ihre
+--   Speicherplaetze bleiben). Neu begonnen wird von selbst bei jedem Start nach mind. 20 s am Boden (vorher
+--   mind. 30 s Flug). Ohne Druck auf UEBERNEHMEN bleibt die bestehende Korrektur unveraendert.
 -- Sensor (1.5): Vorgabe "SM GPS-Logger 3", das Widget sucht Airspeed, TEK-Vario, GPS, GPS-Geschw. und GPS-Hoehe
 --   selbst (S.Port-AppID mit Instanz 0..15, sonst Ethos-Name; Vario von der hoechsten Instanz her, weil der
 --   Logger eine andere Instanz bekommt, wenn der Empfaenger ein eigenes Vario hat). "Manuell" zeigt die
@@ -357,12 +399,7 @@ local function readKorr(mname)
   if not (ok and f) then return nil end
   local okR, text = pcall(f.read, f, "*a")
   pcall(f.close, f)
-  text = okR and tostring(text or "") or ""
-  local r = {}
-  local a, b = text:match("^(%-?%d+);(%d+)")                  -- Format 1.1: tekX;tekLag
-  if a then r.tekX, r.tekLag = a, b end
-  for k, v in text:gmatch("([%w]+)=([^\r\n]*)") do r[k] = v end
-  return r
+  return MM_TEK.parseRaw(okR and text or "")                 -- V2: gemeinsames Format (shared/tek.lua)
 end
 
 local function saveKorr(w)
@@ -375,6 +412,8 @@ local function saveKorr(w)
     if n == "" and old and old[k] then n = old[k] end      -- Sensor (noch) nicht gewaehlt: alten Namen behalten
     t[#t + 1] = k .. "=" .. n
   end
+  -- V2: gelernter Vario-Faktor pro Modell (schreibt nicht dieses Widget) bleibt beim Uebernehmen erhalten
+  if old and tonumber(old.varioFactor) then t[#t + 1] = "varioFactor=" .. old.varioFactor end
   local ok, f = pcall(io.open, korrName(), "w")
   if ok and f then
     pcall(f.write, f, table.concat(t, "\n") .. "\n")
@@ -595,6 +634,8 @@ local function classResult(c)
 end
 
 -- Ergebnis TEK: beste Verzoegerung, x, Bestimmtheit, ungefaehre Unsicherheit
+local TEK_SE = 0.05      -- 1.9.1: TEK-Korrektur gilt ab Unsicherheit +-5 %
+
 local function tekResult(s)
   if s.sn < 50 then return nil end
   local best, bestV = nil, -1
@@ -635,7 +676,7 @@ end
 -- (gespeichert), w[k] die wirksamen Quellen, mit denen die Messung rechnet.
 local DEV_KEYS = {"air", "vario", "gpsSpd", "gps", "alt"}
 local DEV_ROLE = {
-  air    = {lbl = "Airspeed",    ids = {0x0A00}, names = {"Airspeed", "ASpd"}},
+  air    = {lbl = "Airspeed",    ids = {0x0A00}, names = {"Airspeed", "ASpd", "Fluggeschw.", "Fluggeschwindigkeit", "Air Speed"}},
   vario  = {lbl = "Vario",       ids = {0x0110}, desc = true, names = {"Steigr. Vario", "VSpeed", "Vario"}},
   gpsSpd = {lbl = "GPS-Geschw.", ids = {0x0830}, names = {"GPS-Geschw.", "GSpd", "GPS Speed"}},
   gps    = {lbl = "GPS",         ids = {0x0800}, names = {"GPS"}},
@@ -1168,18 +1209,14 @@ local function create()
   return w
 end
 
--- Schalter aktiv (ueber 5 %); zaehlt nur das Umlegen, nicht die Stellung beim Start
-local function switchEdge(w, key)
-  local v = readNumber(w[key])
-  local on = v ~= nil and v > 50
-  local prev = w[key .. "_on"]
-  w[key .. "_on"] = on
-  return on and prev == false
-end
-
--- Messung uebernehmen: Fahrt-Faktor (ab 1 Kreis) und TEK-Korrektur (ab 5 s Fahrtwechsel, r2 ab 0.3, +-5 %)
+-- Messung uebernehmen: Fahrt-Faktor (ab 1 Kreis) und TEK-Korrektur (ab 5 s Fahrtwechsel, Unsicherheit bis +-5 %)
 local function takeOver(w, now)
   local s = S
+  if s.flying then
+    s.taken = {t = now, ground = true, txt = "Uebernehmen geht nur am Boden"}
+    playToneSafe(400, 400)
+    return
+  end
   local parts = {}
   local k, _, n = airResult(s)
   local airPct, tekPct = nil, nil
@@ -1189,8 +1226,9 @@ local function takeOver(w, now)
     parts[#parts + 1] = string.format("Fahrt %.1f %% (%d Kreise)", airPct, n)
   end
   local xv, r2, lag, se = tekResult(s)
-  if xv and s.manSec >= 5 and (r2 < 0.3 or se > 0.05) then
-    parts[#parts + 1] = string.format("TEK unsicher (r2 %.2f), nicht uebernommen", r2)
+  -- 1.9.1: nur die Genauigkeit (se) zaehlt; ein kleines r2 heisst bei passender Duese nur "kaum Einfluss"
+  if xv and s.manSec >= 5 and se > TEK_SE then
+    parts[#parts + 1] = string.format("TEK unsicher (+-%.0f %%), nicht uebernommen", 100 * se)
   elseif xv and s.manSec >= 5 then
     w.tekX = clamp(math.floor(1000 * xv + 0.5), -500, 500)
     w.tekLag = clamp(math.floor(lag / GRID + 0.5), 0, RING - 1)
@@ -1246,22 +1284,19 @@ local function wakeup(w)
   devStep(w, now)
   measure(now)
   if S then
-    if switchEdge(w, "swTake") then takeOver(w, now) end
-    if switchEdge(w, "swReset") then
-      local mn = S.model
-      resetAll()
-      S.model = mn
-      S.taken = {t = now, txt = "Neu begonnen"}
-      playToneSafe(1000, 300)
-    end
-    -- nach der Landung automatisch uebernehmen (einmal pro Flug)
+    -- 1.9: neuer Start (nach mind. 30 s Flug und 20 s am Boden) beginnt die Messung neu
     local s = S
-    if s.flying then s.autoDone, s.landT = false, nil
-    elseif (w.autoTake or 2) == 1 and s.flyT > 60 and not s.autoDone then
-      if (not s.tas or s.tas < 4) and (not s.gs or s.gs < 2) then
-        s.landT = s.landT or now
-        if now - s.landT >= 3 then s.autoDone = true; takeOver(w, now) end
-      else s.landT = nil end
+    if s.flying then
+      if s.groundT and now - s.groundT >= 20 and s.flyT >= 30 then
+        local mn = s.model
+        resetAll()
+        S.model = mn
+        S.taken = {t = now, reset = true, txt = "Neuer Start: Messung neu begonnen, Korrektur unveraendert"}
+      else
+        s.groundT = nil
+      end
+    elseif s.flyT > 0 then
+      s.groundT = s.groundT or now
     end
     saveResult(w, now)
   end
@@ -1306,6 +1341,8 @@ end
 -- Was jetzt fliegen? Befehl (gross), Erklaerung, Farbe
 local function advice(w, s, now)
   if s.taken and now - s.taken.t < 8 then
+    if s.taken.reset then return "NEU BEGONNEN", s.taken.txt, C.BLUE end
+    if s.taken.ground then return "NUR AM BODEN", s.taken.txt, C.ORANGE end
     return s.taken.fail and "NICHTS ZU UEBERNEHMEN" or "UEBERNOMMEN", s.taken.txt, s.taken.fail and C.ORANGE or C.GREEN
   end
   local auto = (w.dev or 1) == 1
@@ -1322,21 +1359,30 @@ local function advice(w, s, now)
     if rest > MOTOR_HOLD - 1 then return "MOTOR - PAUSE", "Messung startet 15 s nach Motor aus", C.BLUE end
     return "MOTOR - PAUSE", string.format("Messung startet in %.0f s", math.max(rest, 0)), C.BLUE
   end
-  if not s.flying then return "BEREIT", "Nach dem Start: ganze Kreise fliegen", C.DIM end
+  local takeHow = "Konfiguration oeffnen, UEBERNEHMEN druecken"
+  if not s.flying then
+    local hasAir = airResult(s)
+    local hasTek = s.manSec >= 5 and tekResult(s)
+    if hasAir or hasTek then
+      return "GELANDET - UEBERNEHMEN", takeHow, C.GREEN
+    end
+    return "BEREIT", "Nach dem Start: ganze Kreise fliegen", C.DIM
+  end
   local n = #s.circles
   if s.fit then return "KREIS GEZAEHLT ...", "wird gerechnet", C.BLUE end
   if n < w.circles then
     return string.format("KREISEN  %d/%d", n + 1, w.circles),
       string.format("Ganze Kreise, eine Richtung, Fahrt ruhig - Kreis %d Grad von 360", math.floor(s.turnNow or 0)), C.TXT
   end
+  local _, _, _, tse = tekResult(s)
+  if s.manSec >= w.manSec and (not tse or tse > TEK_SE) then
+    return "WEITER FAHRT WECHSELN", tse and string.format("TEK noch ungenau (+-%.0f %%, gut ab +-%.0f %%)", 100 * tse, 100 * TEK_SE) or
+      "noch zu wenig TEK-Werte", C.ORANGE
+  end
   if s.manSec < w.manSec then
     return "FAHRT WECHSELN", string.format("Geradeaus hochziehen und andruecken - %.0f von %d s", s.manSec, w.manSec), C.TXT
   end
-  if w.autoTake == 1 and not validSource(w.swTake) then
-    return "FERTIG - LANDEN", "Die Werte werden nach der Landung uebernommen", C.GREEN
-  end
-  return "FERTIG - UEBERNEHMEN", "Schalter " .. swName(w, "swTake", "(in Konfiguration waehlen)") .. " umlegen" ..
-    (w.autoTake == 1 and " oder landen" or ""), C.GREEN
+  return "FERTIG - LANDEN", "Nach der Landung: " .. takeHow, C.GREEN
 end
 
 local function paint(w)
@@ -1351,15 +1397,23 @@ local function paint(w)
   local sH, xsH = textHeight(FONT_S), textHeight(FONT_XS)
   local xlH = textHeight(FONT_XL)
 
-  -- Kopf: Live-Werte
-  local live = string.format("Fahrt %s  GPS %s  TAS %s km/h   TEK %s  korr %s m/s",
-    s.ias and string.format("%.0f", s.ias * KMH) or "--",
-    s.gs and string.format("%.0f", s.gs * KMH) or "--",
-    s.tas and string.format("%.0f", s.tas * KMH) or "--",
-    s.vario and string.format("%+.1f", s.vario) or "--",
-    s.teKorr and string.format("%+.1f", s.teKorr) or "--")
-  drawT(m, 3, W - 2 * m, live, FONT_S, C.TXT, "l")
-  local y = sH + 8
+  -- Kopf: Live-Werte in Zellen, Wert gross (1.8: Christoph, eine Zeile in FONT_S war zu klein)
+  local big = H >= 300
+  local vF, rF = big and FONT_XL or FONT_L, big and FONT_XL or FONT_L
+  local vH = textHeight(vF)
+  local cells = {
+    {"Fahrt km/h", s.ias and string.format("%.0f", s.ias * KMH) or "--"},
+    {"GPS km/h", s.gs and string.format("%.0f", s.gs * KMH) or "--"},
+    {"TAS km/h", s.tas and string.format("%.0f", s.tas * KMH) or "--"},
+    {"TEK m/s", s.vario and string.format("%+.1f", s.vario) or "--"},
+    {"TEK korr. m/s", s.teKorr and string.format("%+.1f", s.teKorr) or "--"}}
+  local cw = math.floor((W - 2 * m) / #cells)
+  for i, c in ipairs(cells) do
+    local cx = m + (i - 1) * cw
+    drawT(cx, 2, cw - 4, c[1], FONT_XS, C.DIM, "l")
+    drawT(cx, 2 + xsH, cw - 4, c[2], vF, C.TXT, "l")
+  end
+  local y = 2 + xsH + vH + 6
 
   -- Befehl gross
   local cmd, det, acol = advice(w, s, now)
@@ -1379,43 +1433,43 @@ local function paint(w)
   y = top
   drawT(xL, y, colW, "FAHRT-KORREKTUR", FONT_XS, C.DIM, "l")
   y = y + xsH + 2
-  local lH = textHeight(FONT_L)
+  local lH = textHeight(rF)
   local k, sp, n = airResult(s)
   if k then
     local col = (n >= w.circles and sp < 0.02) and C.GREEN or C.ORANGE
     if k < 0.8 or k > 1.25 then col = C.RED end
-    local _, tw = drawT(xL, y, colW, string.format("%.1f %%", 100 * k), FONT_L, col, "l")
-    drawT(xL + tw + 8, y, colW - tw - 8, string.format("+-%.1f %%, %d Kreise", 100 * sp, n), FONT_XS, C.TXT, "l")
-    drawT(xL + tw + 8, y + xsH, colW - tw - 8, string.format("oder im Logger %d %%", math.floor(w.curFactor * k + 0.5)),
-      FONT_XS, C.DIM, "l")
+    local _, tw = drawT(xL, y, colW, string.format("%.1f %%", 100 * k), rF, col, "l")
+    drawT(xL + tw + 8, y, colW - tw - 8, string.format("+-%.1f %%, %d Kreise", 100 * sp, n), FONT_S, C.TXT, "l")
+    drawT(xL + tw + 8, y + sH, colW - tw - 8, string.format("oder im Logger %d %%", math.floor(w.curFactor * k + 0.5)),
+      FONT_S, C.DIM, "l")
   else
-    drawT(xL, y, colW, "--", FONT_L, C.DIM, "l")
+    drawT(xL, y, colW, "--", rF, C.DIM, "l")
   end
   y = y + lH + 2
-  drawT(xL, y, colW, string.format("eingestellt (Fahrt korr.): %.1f %%", (w.airK or 1000) / 10), FONT_XS, C.DIM, "l")
-  y = y + xsH
+  drawT(xL, y, colW, string.format("eingestellt (Fahrt korr.): %.1f %%", (w.airK or 1000) / 10), FONT_S, C.DIM, "l")
+  y = y + sH
   if s.lastReject and now - s.lastReject.t < 15 then
-    drawT(xL, y, colW, "verworfen: " .. s.lastReject.why, FONT_XS, C.ORANGE, "l")
-    y = y + xsH
+    drawT(xL, y, colW, "verworfen: " .. s.lastReject.why, FONT_S, C.ORANGE, "l")
+    y = y + sH
   end
   local cs = s.circles
   for i = #cs, 1, -1 do
-    if y + xsH > foot then break end
+    if y + sH > foot then break end
     local c = cs[i]
     drawT(xL, y, colW, string.format("%.0f km/h  k %.3f  Wind %.0f/%03d", c.ias * KMH, c.k, c.wind * KMH,
-      math.floor(c.from + 0.5) % 360), FONT_XS, C.TXT, "l")
-    y = y + xsH
+      math.floor(c.from + 0.5) % 360), FONT_S, C.TXT, "l")
+    y = y + sH
   end
   local keys = {}
   for ci in pairs(s.cls) do keys[#keys + 1] = ci end
   table.sort(keys)
   for _, ci in ipairs(keys) do
-    if y + xsH > foot then break end
+    if y + sH > foot then break end
     local kc, opp = classResult(s.cls[ci])
     if kc then
       drawT(xL, y, colW, string.format("Gerade %d-%d: k %.3f %s", ci * 10, ci * 10 + 10, kc,
-        opp and "" or "(Gegenrichtung fehlt)"), FONT_XS, opp and C.TXT or C.DIM, "l")
-      y = y + xsH
+        opp and "" or "(Gegenrichtung fehlt)"), FONT_S, opp and C.TXT or C.DIM, "l")
+      y = y + sH
     end
   end
 
@@ -1426,38 +1480,49 @@ local function paint(w)
   local x, r2, lag, se = tekResult(s)
   if x and s.manSec >= 5 then
     local col = (s.manSec >= w.manSec and se < 0.04) and C.GREEN or C.ORANGE
-    local _, tw = drawT(xR, y, colW, string.format("%+.0f %%", 100 * x), FONT_L, col, "l")
-    drawT(xR + tw + 8, y, colW - tw - 8, string.format("+-%.0f %%, r2 %.2f", 100 * se, r2), FONT_XS, C.TXT, "l")
-    drawT(xR + tw + 8, y + xsH, colW - tw - 8, string.format("Verz. %.1f s, %.0f s Wechsel", lag, s.manSec), FONT_XS, C.TXT, "l")
+    local _, tw = drawT(xR, y, colW, string.format("%+.0f %%", 100 * x), rF, col, "l")
+    drawT(xR + tw + 8, y, colW - tw - 8, string.format("+-%.0f %%, r2 %.2f", 100 * se, r2), FONT_S, C.TXT, "l")
+    drawT(xR + tw + 8, y + sH, colW - tw - 8, string.format("Verz. %.1f s, %.0f s Wechsel", lag, s.manSec), FONT_S, C.TXT, "l")
     y = y + lH + 2
     local txt = x > 0.02 and "Duese kompensiert zu wenig" or x < -0.02 and "Duese kompensiert zu stark" or "Duese passt"
-    drawT(xR, y, colW, txt, FONT_XS, C.TXT, "l")
-    y = y + xsH
+    drawT(xR, y, colW, txt, FONT_S, C.TXT, "l")
+    y = y + sH
   else
-    drawT(xR, y, colW, "--", FONT_L, C.DIM, "l")
+    drawT(xR, y, colW, "--", rF, C.DIM, "l")
     y = y + lH + 2
-    drawT(xR, y, colW, string.format("Fahrtwechsel %.0f s", s.manSec), FONT_XS, C.DIM, "l")
-    y = y + xsH
+    drawT(xR, y, colW, string.format("Fahrtwechsel %.0f s", s.manSec), FONT_S, C.DIM, "l")
+    y = y + sH
   end
   if k then
-    drawT(xR, y, colW, string.format("aus Fahrt-Korrektur erwartet %+.0f %%", 100 * (k * k - 1)), FONT_XS, C.DIM, "l")
-    y = y + xsH
+    drawT(xR, y, colW, string.format("aus Fahrt-Korrektur erwartet %+.0f %%", 100 * (k * k - 1)), FONT_S, C.DIM, "l")
+    y = y + sH
   end
   drawT(xR, y, colW, string.format("eingestellt (TEK korr.): %+.1f %%, %.1f s", (w.tekX or 0) / 10, (w.tekLag or 0) * GRID),
-    FONT_XS, C.DIM, "l")
+    FONT_S, C.DIM, "l")
 
   -- Fuss: Schalter
-  local hint = string.format("Uebernehmen: %s    Neu beginnen: %s    Motor: %s",
-    (validSource(w.swTake) and srcName(w.swTake) or (w.autoTake == 1 and "" or "kein Schalter")) ..
-      (w.autoTake == 1 and (validSource(w.swTake) and " + nach Landung" or "nach Landung") or ""),
-    swName(w, "swReset", "kein Schalter"),
+  local hint = string.format("Uebernehmen: in der Konfiguration (am Boden)    Motor: %s",
     validSource(w.motor) and (srcName(w.motor) .. ((w.motorAuto or 1) ~= 2 and " + Vario" or "")) or
       ((w.motorAuto or 1) ~= 2 and "am Vario" or "aus"))
-  local hcol = ((validSource(w.swTake) or w.autoTake == 1) and validSource(w.swReset)) and C.DIM or C.ORANGE
+  local hcol = C.DIM
   drawT(m, foot, W - 2 * m, hint, FONT_XS, hcol, "l")
 end
 
 -- ---------------------------------------------------------------- Konfiguration
+
+-- Was UEBERNEHMEN jetzt nehmen wuerde (gleiche Regeln wie takeOver)
+local function measText(s)
+  local t = {}
+  local k, _, n = airResult(s)
+  if k then t[#t + 1] = string.format("Fahrt %.1f %% (%d Kreise)", 100 * k, n) end
+  local xv, r2, _, se = tekResult(s)
+  if xv and s.manSec >= 5 then
+    if se > TEK_SE then t[#t + 1] = string.format("TEK unsicher (+-%.0f %%)", 100 * se)
+    else t[#t + 1] = string.format("TEK %+.1f %%", math.floor(1000 * xv + 0.5) / 10) end
+  end
+  if s.flying then t[#t + 1] = "(im Flug)" end
+  return #t > 0 and table.concat(t, ", ") or "noch nichts gemessen"
+end
 
 local function addSource(w, label, prop)
   local line = form.addLine(label)
@@ -1490,9 +1555,23 @@ local function configure(w)
     for i, t in ipairs(fr) do local l = form.addLine(i == 1 and "  gefunden" or ""); form.addStaticText(l, form.getFieldSlots(l)[0], t) end
     for i, t in ipairs(mi) do local l = form.addLine(i == 1 and "  fehlt" or ""); form.addStaticText(l, form.getFieldSlots(l)[0], t) end
   end
-  addSource(w, "Schalter Uebernehmen", "swTake")
-  addSource(w, "Schalter Neu beginnen", "swReset")
-  addChoice(w, "Nach der Landung automatisch uebernehmen", "autoTake", {{"Nein", 2}, {"Ja", 1}})
+  -- 1.9: Uebernehmen per Knopf (nur am Boden), statt Schalter
+  do
+    local sm = S and measText(S) or "noch nichts gemessen"
+    local tl = form.addLine("Messung")
+    form.addStaticText(tl, form.getFieldSlots(tl)[0], sm)
+    if S and S.taken and S.taken.cfg then
+      local rl = form.addLine("")
+      form.addStaticText(rl, form.getFieldSlots(rl)[0], (S.taken.fail and "NICHT: " or "") .. S.taken.txt)
+    end
+    local bl = form.addLine("Messung als Korrektur")
+    form.addTextButton(bl, nil, "UEBERNEHMEN", function()
+      if not S then return end
+      takeOver(w, os.clock())
+      if S.taken then S.taken.cfg = true end
+      if form.clear then pcall(form.clear); configure(w) end
+    end)
+  end
   addNumber(w, "Airspeed-Faktor im Logger (%)", "curFactor", 50, 200)
   -- ohne form.clear (Seite laesst sich nicht neu aufbauen) die Hand-Felder immer zeigen
   if hand or not form.clear then

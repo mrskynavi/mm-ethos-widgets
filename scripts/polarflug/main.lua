@@ -185,6 +185,189 @@ function MM_POLAR.flapMatches(flapVal, targetVal, tol)
   return math.abs(flapVal - targetVal) <= t
 end
 -- <<< END shared/polar.lua
+-- >>> BEGIN shared/tek.lua
+-- Shared Module: tek.lua
+-- Einheitliches Lesen von scripts/tekkal/korrektur_<Modell>.txt und die TEK-/Fahrt-Korrektur daraus.
+-- Die Datei schreibt die TEK-Kalibrierung: Zeilen key=Wert, tekX in Promille, tekLag in 0.1-s-Schritten, airK in
+-- Promille (alt: erste Zeile "tekX;tekLag"), dazu der gelernte Vario-Faktor pro Modell (varioFactor, Standard 1.0).
+-- SkyNavigator und Polarflug korrigieren damit die rohen Logger-Sensoren selbst (gleich wie die Quellen
+-- "TEK korr." und "Fahrt korr." der TEK-Kalibrierung):
+--   TEK korr.  = Logger-TEK + tekX/1000 * d(TAS^2/2g)/dt (0.1-s-Raster, lpf 0.25 s, um tekLag Schritte verzoegert)
+--   Fahrt korr. = Logger-Fahrt * airK/1000
+local MM_TEK = {}
+
+MM_TEK.DIRS = {"/scripts/tekkal/", "scripts/tekkal/", "../tekkal/"}
+
+function MM_TEK.clamp(x, lo, hi) if x < lo then return lo elseif x > hi then return hi end return x end
+
+function MM_TEK.fileName(model)
+  return "korrektur_" .. tostring(model or "Modell"):gsub("[^%w%-_]", "_") .. ".txt"
+end
+
+-- Rohwerte (Texte) der Datei: {tekX = "...", airK = "...", air = "Sensorname", ...}
+function MM_TEK.parseRaw(text)
+  text = tostring(text or "")
+  local r = {}
+  local a, b = text:match("^(%-?%d+);(%d+)")
+  if a then r.tekX, r.tekLag = a, b end
+  for k, v in text:gmatch("([%w]+)=([^\r\n]*)") do r[k] = v end
+  return r
+end
+
+-- Korrekturwerte, begrenzt: tekX -500..500 Promille, tekLag 0..15 Schritte, airK 500..2000 Promille, varioFactor 0.5..1.8
+function MM_TEK.values(r)
+  r = r or {}
+  return {tekX = MM_TEK.clamp(tonumber(r.tekX) or 0, -500, 500), tekLag = MM_TEK.clamp(tonumber(r.tekLag) or 0, 0, 15),
+    airK = MM_TEK.clamp(tonumber(r.airK) or 1000, 500, 2000), varioFactor = MM_TEK.clamp(tonumber(r.varioFactor) or 1, 0.5, 1.8)}
+end
+
+-- Datei des Modells lesen. Liefert Werte (MM_TEK.values), Rohwerte und Pfad, oder nil ohne Datei.
+function MM_TEK.read(model, dirs)
+  if not (io and io.open) then return nil end
+  local name = MM_TEK.fileName(model)
+  for _, d in ipairs(dirs or MM_TEK.DIRS) do
+    local ok, f = pcall(io.open, d .. name, "r")
+    if ok and f then
+      local okR, text = pcall(f.read, f, "*a")
+      pcall(f.close, f)
+      local raw = MM_TEK.parseRaw(okR and text or "")
+      return MM_TEK.values(raw), raw, d .. name
+    end
+  end
+  return nil
+end
+
+-- TEK-Korrektur: Aenderung der Bewegungsenergie aus der rohen wahren Fahrt (m/s) mitfuehren. Zustand in holder.tk.
+MM_TEK.A = 1 - math.exp(-0.1 / 0.25)          -- lpf 0.25 s im 0.1-s-Raster
+function MM_TEK.step(holder, dt, tasRaw)
+  local s = holder.tk
+  if not s then s = {acc = 0, ri = 0, r = {}}; holder.tk = s end
+  s.acc = s.acc + dt
+  if s.acc >= 0.1 then
+    s.acc = s.acc - 0.1
+    if s.acc > 0.1 then s.acc = 0 end
+    local Es0, e = s.Es, tasRaw * tasRaw / 19.62
+    s.Es = Es0 and (Es0 + MM_TEK.A * (e - Es0)) or e
+    s.ri = s.ri % 16 + 1
+    s.r[s.ri] = Es0 and (s.Es - Es0) / 0.1 or 0
+  end
+end
+
+-- Korrektur in m/s, die zum rohen TEK-Vario addiert wird (K = MM_TEK.values)
+function MM_TEK.corr(holder, K)
+  local s = holder.tk
+  if not (s and K and s.ri > 0) then return 0 end
+  return K.tekX / 1000 * (s.r[(s.ri - K.tekLag - 1) % 16 + 1] or 0)
+end
+
+-- Vario mit dem gelernten Vario-Faktor des Modells (nur Messung/Rechnung, der Vario-Ton bleibt roh)
+function MM_TEK.applyVario(varioRaw, varioFactor, tekCorr)
+  if type(varioRaw) ~= "number" then return nil end
+  local vf = (type(varioFactor) == "number" and varioFactor >= 0.5 and varioFactor <= 1.8) and varioFactor or 1.0
+  return varioRaw * vf + (tekCorr or 0)
+end
+
+-- Lernt den Vario-Faktor aus Baro-Hoehenaenderung (dh) vs. integriertem Vario (intVario), z.B. im Einflug-Steigflug.
+-- Schuetzt vor Ausreissern durch Mindest-Hoehenaenderung (>= 30 m) und Plausibilitaetsgrenzen (0.7..1.4).
+function MM_TEK.estimateVarioFactor(dhMeters, integratedVarioMeters)
+  if type(dhMeters) ~= "number" or type(integratedVarioMeters) ~= "number" then return nil end
+  if math.abs(dhMeters) < 30 or math.abs(integratedVarioMeters) < 20 then return nil end
+  if dhMeters * integratedVarioMeters <= 0 then return nil end
+  local f = dhMeters / integratedVarioMeters
+  if f < 0.70 or f > 1.40 then return nil end
+  return f
+end
+-- <<< END shared/tek.lua
+-- >>> BEGIN shared/polsel.lua
+-- Shared Module: polsel.lua
+-- Welche Polare pro Modell gilt: App-Polare (scripts/maccready/polaren.lua, schreibt der MM Flight Analyzer bei jedem
+-- Anschliessen neu) oder die Messung des Widgets Polarflug (polaren_flug.lua). Die Wahl steht in polarwahl.lua
+-- ({["Modell"] = "flug"}; ohne Eintrag gilt die App) und wird in SkyNavigator oder Sollfahrt gesetzt. Das
+-- Leergewicht (mass) kommt immer aus dem Eintrag der App.
+local MM_POLSEL = {}
+
+MM_POLSEL.FLUG = {"/scripts/maccready/polaren_flug.lua", "scripts/maccready/polaren_flug.lua", "../maccready/polaren_flug.lua"}
+MM_POLSEL.WAHL = {"/scripts/maccready/polarwahl.lua", "scripts/maccready/polarwahl.lua", "../maccready/polarwahl.lua"}
+
+function MM_POLSEL.norm(x) return (tostring(x):lower():gsub("^%s+", ""):gsub("%s+$", "")) end
+
+-- Lua-Tabellen-Datei lesen (erster Pfad, der geht). Liefert Tabelle und Pfad oder nil.
+function MM_POLSEL.load(paths)
+  for _, path in ipairs(paths) do
+    local chunk
+    if loadfile then
+      local ok, c = pcall(loadfile, path, "t", {})
+      if ok and type(c) == "function" then chunk = c end
+    end
+    if not chunk and io and io.open and load then
+      local okOpen, f = pcall(io.open, path, "r")
+      if okOpen and f then
+        local okRead, text = pcall(f.read, f, "*a")
+        pcall(f.close, f)
+        if okRead and type(text) == "string" then
+          local okLoad, c = pcall(load, text, "=" .. path, "t", {})
+          if okLoad and type(c) == "function" then chunk = c end
+        end
+      end
+    end
+    if chunk then
+      local ok, t = pcall(chunk)
+      if ok and type(t) == "table" then return t, path end
+    end
+  end
+  return nil
+end
+
+-- Wahl fuer das Modell: "flug" oder "app"
+function MM_POLSEL.sel(name)
+  local t = MM_POLSEL.load(MM_POLSEL.WAHL)
+  if type(t) ~= "table" or not name then return "app" end
+  local want = MM_POLSEL.norm(name)
+  for k, x in pairs(t) do
+    if type(k) == "string" and MM_POLSEL.norm(k) == want then return x == "flug" and "flug" or "app" end
+  end
+  return "app"
+end
+
+-- Wahl fuer das Modell schreiben (andere Modelle bleiben). true, wenn geschrieben.
+function MM_POLSEL.setSel(name, v)
+  if not name then return false end
+  local t, path = MM_POLSEL.load(MM_POLSEL.WAHL)
+  t = type(t) == "table" and t or {}
+  local want, drop = MM_POLSEL.norm(name), {}
+  for k in pairs(t) do if type(k) == "string" and MM_POLSEL.norm(k) == want then drop[#drop + 1] = k end end
+  for _, k in ipairs(drop) do t[k] = nil end
+  t[name] = (v == "flug") and "flug" or "app"
+  local keys = {}
+  for k, x in pairs(t) do if type(k) == "string" and (x == "flug" or x == "app") then keys[#keys + 1] = k end end
+  table.sort(keys)
+  local out = {"-- Welche Polare pro Modell gilt: \"app\" = polaren.lua (MM Flight Analyzer), \"flug\" = polaren_flug.lua (Widget Polarflug)\n-- Gesetzt in der Konfiguration von SkyNavigator oder Sollfahrt.\nreturn {\n"}
+  for _, k in ipairs(keys) do out[#out + 1] = string.format("  [%q] = %q,\n", k, t[k]) end
+  out[#out + 1] = "}\n"
+  if not (io and io.open) then return false end
+  for _, pth in ipairs(path and {path} or MM_POLSEL.WAHL) do
+    local okO, f = pcall(io.open, pth, "w")
+    if okO and f then
+      local okW = pcall(f.write, f, table.concat(out))
+      pcall(f.close, f)
+      if okW then return true end
+    end
+  end
+  return false
+end
+
+-- Gueltiger Eintrag: bei Wahl "flug" und vorhandener Messung eine Kopie der Messung mit dem Leergewicht der App.
+-- Liefert Eintrag und "flug" oder "app".
+function MM_POLSEL.pick(appEntry, flugEntry, sel)
+  if sel == "flug" and type(flugEntry) == "table" then
+    local c = {}
+    for k, v in pairs(flugEntry) do c[k] = v end
+    c.mass = appEntry and appEntry.mass or c.mass
+    return c, "flug"
+  end
+  return appEntry, "app"
+end
+-- <<< END shared/polsel.lua
 --
 -- Anzeige 1 (Balken): ein Balken pro Geschwindigkeitsbereich (Standard 20-30, 30-40 ... km/h).
 --   Im Balken steht die Zahl der Messpunkte, die fuer die Polare nutzbar sind. Farbe:
@@ -195,10 +378,15 @@ end
 --   Geradeausflug in einen anderen Bereich, wird er angesagt (nach 2 s, gegen Phygoide).
 -- Anzeige 2 (Polare): Knopf oben rechts. Physikalische Polare Sinken = A*v^3 + B/v wie im Tab
 --   Polare des MM Flight Analyzers, mit allen Messpunkten, Klassen-Medianen und der aktuellen TAS.
---   Violett: die Polare aus scripts/maccready/polaren.lua. Knopf "-> polaren.lua" (zweimal tippen)
---   aktualisiert dort den Eintrag dieses Modells (alte Datei: polaren_alt.lua): im erflogenen
---   Bereich gilt die Messung, ausserhalb bleibt die alte Polare ("Bereich ergaenzen"). Uebrige Felder
---   des Eintrags (mass = Leergewicht, ver, fix) und alle anderen Modelle bleiben unveraendert.
+--   Violett: die bisherige Polare (letzte Messung aus polaren_flug.lua, sonst die der App aus polaren.lua).
+--   Knopf "SPEICHERN" (zweimal tippen) schreibt die Messung als Eintrag dieses Modells in
+--   scripts/maccready/polaren_flug.lua (alte Datei: polaren_flug_alt.lua): im erflogenen Bereich gilt die
+--   Messung, ausserhalb bleibt die bisherige Polare ("Bereich ergaenzen"). 1.7 (Christoph 01.12.2026):
+--   polaren.lua gehoert der App, die sie bei jedem Anschliessen neu schreibt; darum eine eigene Datei. Ob die
+--   App-Polare oder die Messung gilt, waehlt man pro Modell in SkyNavigator oder Sollfahrt (polarwahl.lua).
+-- 1.9 (Christoph 05.12.2026): SPEICHERN auch in der Konfiguration (ein Druck, Ergebnis steht darunter). Ansicht
+--   Balken/Polare zusaetzlich ueber eine Schalter-Quelle "Ansicht-Schalter" (aktiv = Polare); es zaehlt nur das
+--   Umlegen, der Knopf im Bild schaltet weiter dazwischen um (z.B. im Simulator).
 --
 -- Messpunkt (gleiche Filter wie der Tab Polare der App): eine Sekunde Gleitflug,
 --   Motor aus und 15 s danach, geradeaus (Kurs aendert unter 8 Grad/s), Fahrt aendert unter
@@ -701,6 +889,8 @@ local function findKmhUnit()
   return kmhUnit
 end
 
+local SN   -- 1.8: Sensor-Geraet und TEK-Korrektur (weiter unten), hier schon fuer airspeedTas bekannt
+
 -- Fahrt vom Staudruck-Sensor in m/s (wahre Fahrt), nil wenn keiner oder unplausibel (siehe Kopf)
 local function airspeedTas(w, now, dt, gs)
   local src = validSource(w.airSrc)
@@ -720,6 +910,8 @@ local function airspeedTas(w, now, dt, gs)
   local ias = v * (u == 2 and 1 / KMH or u == 3 and 0.514444 or u == 5 and 0.44704 or 1)
   if v ~= w.asRaw then w.asRaw, w.asChg = v, now end
   local sigma = (1 - 2.2558e-5 * clamp(w.alt or 0, -500, 6000)) ^ 4.2559
+  if SN.korrOn(w, "vario") then SN.TK.step(w, dt, ias / math.sqrt(sigma)) end      -- 1.8: TEK aus der rohen Fahrt
+  if SN.korrOn(w, "airSrc") then ias = ias * w.korrV.airK / 1000 end
   w.asTas = lpf(w.asTas, ias / math.sqrt(sigma), dt, 0.2)
   if now - (w.asChg or now) >= 5 or (w.asTas < 5 and (gs or 0) > 12) then return nil end
   return w.asTas
@@ -991,7 +1183,7 @@ local function announceStep(w, now, kmh)
   end
 end
 
--- ---------------------------------------------------------------- Polare in polaren.lua uebernehmen
+-- ---------------------------------------------------------------- Messung speichern (polaren_flug.lua, 1.7)
 -- Knopf in der Polaren-Ansicht: die gemessene Kurve ersetzt den Eintrag dieses Modells in
 -- scripts/maccready/polaren.lua (dieselbe Datei, die der MM Flight Analyzer schreibt und das
 -- Sollfahrt-Widget liest). Format wie in der App: Vario = a*v^2 + b*v + c (m/s, Sinken negativ),
@@ -1003,6 +1195,8 @@ local POLAR_PATHS = {
   "scripts/maccready/polaren.lua",
   "../maccready/polaren.lua",
 }
+-- 1.7: Messungen in eigener Datei (die App schreibt polaren.lua bei jedem Anschliessen neu)
+local FLUG_PATHS = MM_POLSEL.FLUG     -- V2: Pfade aus shared/polsel.lua
 
 local function readText(path)
   if not (io and io.open) then return nil end
@@ -1023,9 +1217,9 @@ local function writeText(path, text)
   return nil
 end
 
--- Liest polaren.lua. Liefert Tabelle, Pfad, Text (Tabelle leer, wenn die Datei fehlt).
-local function loadPolarFile()
-  for _, path in ipairs(POLAR_PATHS) do
+-- Liest polaren.lua (bzw. paths). Liefert Tabelle, Pfad, Text (Tabelle leer, wenn die Datei fehlt).
+local function loadPolarFile(paths)
+  for _, path in ipairs(paths or POLAR_PATHS) do
     local text = readText(path)
     if text and load then
       local okL, chunk = pcall(load, text, "polaren", "t", {})
@@ -1053,8 +1247,14 @@ end
 local function refreshStored(w, now)
   if w.storedT and now - w.storedT < 30 and w.storedModel == w.modelName then return end
   w.storedT, w.storedModel = now, w.modelName
-  local all = loadPolarFile()
+  -- 1.7: bisherige Messung dieses Modells, sonst die Polare der App
+  local all = loadPolarFile(FLUG_PATHS)
   local key = findKey(all, w.modelName)
+  w.storedFlug = key ~= nil
+  if not key then
+    all = loadPolarFile()
+    key = findKey(all, w.modelName)
+  end
   local e = key and all[key]
   w.stored = nil
   if e and type(e.a) == "number" and type(e.b) == "number" and type(e.c) == "number" then
@@ -1173,28 +1373,35 @@ local function writeMeasuredPolar(w)
   if not f or #bs < 3 then return nil, "keine Kurve" end
   local name = w.modelName
   if type(name) ~= "string" or name == "" then return nil, "Modellname fehlt" end
-  local all, path, oldText = loadPolarFile()
-  path = path or POLAR_PATHS[1]
+  local all, path, oldText = loadPolarFile(FLUG_PATHS)
+  if not path then
+    local _, appPath = loadPolarFile()
+    path = appPath and appPath:gsub("polaren%.lua$", "polaren_flug.lua") or FLUG_PATHS[1]
+  end
   local key = findKey(all, name) or name
-  local p = newPolar(f, bs, oldFromEntry(all[key]))
+  -- ausserhalb des erflogenen Bereichs: die bisherige Messung, sonst die Polare der App
+  local base = all[key]
+  if not base then local app = loadPolarFile(); local k2 = findKey(app, name); base = k2 and app[k2] end
+  local p = newPolar(f, bs, oldFromEntry(base))
   if not p then return nil, "Parabel nicht moeglich" end
-  -- Nur die Polare ersetzen; uebrige Felder des Eintrags (mass = Leergewicht, ver, fix ...) bleiben.
   local e = type(all[key]) == "table" and all[key] or {}
   e.a, e.b, e.c, e.vMin, e.vMax = -p.a, -p.b, -p.c, p.lo, p.hi
+  e.n = #w.pv
+  if os and os.date then local okD, d = pcall(os.date, "%Y-%m-%d"); if okD and type(d) == "string" then e.at = d end end
   all[key] = e
   if oldText then
-    local backup = path:gsub("polaren%.lua$", "polaren_alt.lua")
-    writeText(backup, oldText)
+    local backup = path:gsub("polaren_flug%.lua$", "polaren_flug_alt.lua")
+    if backup ~= path then writeText(backup, oldText) end
   end
   local keys = {}
   for k, e in pairs(all) do if type(k) == "string" and type(e) == "table" then keys[#keys + 1] = k end end
   table.sort(keys)
   local out = {
-    "-- MM Flight Analyzer: Polaren fuer das MacCready-Widget",
-    "-- Vario (m/s, Sinken negativ) = a*v^2 + b*v + c, v in m/s; vMin/vMax = gueltiger Bereich in m/s",
+    "-- Widget Polarflug: gemessene Polaren pro Modell (die App schreibt diese Datei nicht)",
+    "-- Vario (m/s, Sinken negativ) = a*v^2 + b*v + c, v in m/s; vMin/vMax = gueltiger Bereich in m/s; n = Messpunkte, at = Datum",
     string.format("-- %s: Widget Polarflug, %d Messpunkte fuer %.0f-%.0f km/h%s", key, #w.pv, p.mlo * KMH, p.mhi * KMH,
-      p.merged and ", ausserhalb alte Polare" or ""),
-    "-- Wird von der App ueberschrieben, wenn sie die Polaren auf den Sender schreibt.",
+      p.merged and ", ausserhalb bisherige Polare" or ""),
+    "-- Welche Polare gilt (App oder Messung), steht pro Modell in polarwahl.lua (Konfiguration SkyNavigator/Sollfahrt).",
     "return {",
   }
   for _, k in ipairs(keys) do
@@ -1204,7 +1411,7 @@ local function writeMeasuredPolar(w)
   local err = writeText(path, table.concat(out, "\n") .. "\n")
   if err then return nil, err end
   w.storedT = nil
-  return string.format("polaren.lua: %s neu (%.0f-%.0f km/h%s)", key, p.lo * KMH, p.hi * KMH, p.merged and ", ergaenzt" or "")
+  return string.format("Messung %s gespeichert (%.0f-%.0f km/h%s)", key, p.lo * KMH, p.hi * KMH, p.merged and ", ergaenzt" or "")
 end
 
 -- ---------------------------------------------------------------- Sensor-Geraet (1.6, wie SkyNavigator)
@@ -1217,7 +1424,7 @@ end
 -- barometrisch. Wechsel des Geraets oder "Neu suchen" ueberschreibt die Felder des Geraets; sonst werden nur leere
 -- Felder gefuellt, auch im Betrieb (eine Rolle pro wakeup, Runde alle 20 s), eine Wahl von Hand bleibt.
 -- dev: 1 = SM GPS-Logger 3, 2 = FrSky Vario (+ FrSky-GPS), 0 = keines (Quellen von Hand wie bis 1.5).
-local SN = {
+SN = {
   KEYS = {"gps", "gpsSpd", "gpsAlt", "vario", "airSrc", "crsSrc", "satSrc"},
   ROLE = {
     gps    = {dev = "gps",   lbl = "GPS",      ids = {0x0800}, names = {"GPS"}},
@@ -1225,7 +1432,7 @@ local SN = {
     gpsAlt = {dev = "gps",   lbl = "GPS-Hoehe", ids = {0x0820}, names = {"GAlt", "GPS-H\195\182he", "GPS Alt"}},
     vario  = {dev = "baro",  lbl = "Vario",    ids = {0x0110}, names = {"Steigr. Vario", "VSpeed", "Vario"},
               korr = 0x5FF1, kname = "TEK korr."},
-    airSrc = {dev = "sm",    lbl = "Fahrt",    ids = {0x0A00}, names = {"Airspeed", "ASpd"},
+    airSrc = {dev = "sm",    lbl = "Fahrt",    ids = {0x0A00}, names = {"Airspeed", "ASpd", "Fluggeschw.", "Fluggeschwindigkeit", "Air Speed"},
               korr = 0x5FF2, kname = "Fahrt korr."},
     crsSrc = {dev = "frgps", lbl = "Kurs",     ids = {0x0840}, names = {"GPS-Kurs", "GPS Course", "Hdg"}},  -- SM: Kurs aus Position
     satSrc = {dev = "gps",   lbl = "Sats",     ids = {0x0860}, names = {"Satelliten", "Sats", "GPS Sats"}},
@@ -1271,15 +1478,52 @@ function SN.get(spec)
   return src
 end
 
--- Korrektur der TEK-Kalibrierung fuer dieses Modell vorhanden? (gleicher Dateiname wie in scripts/tekkal)
-function SN.korrFile()
-  if not (io and io.open) then return false end
-  local name = "korrektur_" .. tostring(currentModelName() or "Modell"):gsub("[^%w%-_]", "_") .. ".txt"
-  for _, d in ipairs(SN.KORR_DIRS) do
-    local ok, f = pcall(io.open, d .. name, "r")
-    if ok and f then pcall(f.close, f); return true end
+-- Korrektur der TEK-Kalibrierung fuer dieses Modell lesen (gleicher Dateiname wie in scripts/tekkal).
+-- 1.8 (Christoph 05.12.2026): Werte gleich mitlesen, Polarflug korrigiert selbst wie SkyNavigator 1.50 (SN.TK):
+-- TEK korr. = Logger-TEK + tekX/1000 * d(TAS^2/2g)/dt (0.1-s-Raster, lpf 0.25 s, tekLag Schritte verzoegert),
+-- Fahrt korr. = Logger-Fahrt * airK/1000. Gilt nur mit Sensor-Geraet SM-Logger und den rohen Logger-Sensoren;
+-- steht in einem Feld schon der Sensor "TEK korr."/"Fahrt korr." der TEK-Kalibrierung, nicht doppelt.
+function SN.korrFile(w)
+  if w then w.korrV, w.korrT = nil, os.clock() end
+  -- V2: Lesen im gemeinsamen Modul shared/tek.lua (gleich wie SkyNavigator)
+  local K = MM_TEK.read(currentModelName(), SN.KORR_DIRS)
+  if not K then return false end
+  if w then w.korrV = K end
+  return true
+end
+
+-- ist src der Korrektur-Sensor der TEK-Kalibrierung (dann schon korrigiert)?
+function SN.isKorrSensor(src, R)
+  if not SN.isSet(src) then return false end
+  if SN.call(src, "appId") == R.korr then return true end
+  return SN.call(src, "name") == R.kname
+end
+
+-- Korrektur fuer Rolle k anwenden? (Logger, Datei da, Feld mit rohem Sensor)
+function SN.korrOn(w, k)
+  return w.korrV ~= nil and w.dev == 1 and SN.isSet(w[k]) and not SN.isKorrSensor(w[k], SN.ROLE[k])
+end
+
+-- V2: Rechnung im gemeinsamen Modul shared/tek.lua (gleich wie SkyNavigator)
+SN.TK = {}
+function SN.TK.step(w, dt, tasRaw) MM_TEK.step(w, dt, tasRaw) end
+function SN.TK.corr(w) return MM_TEK.corr(w, w.korrV) end
+
+-- Text fuer Fusszeile/Konfiguration: was gerade korrigiert wird
+function SN.korrText(w)
+  if (w.dev or 0) ~= 1 then return nil end
+  local K = w.korrV
+  if not K then return "ohne Korrektur (keine Datei)" end
+  local a, t = SN.korrOn(w, "airSrc"), SN.korrOn(w, "vario")
+  local pa = SN.isKorrSensor(w.airSrc, SN.ROLE.airSrc)
+  local pt = SN.isKorrSensor(w.vario, SN.ROLE.vario)
+  local function part(on, pre, lbl, v)
+    if on then return lbl .. " " .. v end
+    if pre then return lbl .. " (Sensor korr.)" end
+    return lbl .. " AUS"
   end
-  return false
+  return "KORR " .. part(a, pa, "Fahrt", string.format("x%.3f", K.airK / 1000)) .. "  " ..
+    part(t, pt, "TEK", string.format("%+.1f%%", K.tekX / 10)), (a or pa) and (t or pt)
 end
 
 function SN.wanted(w, R)
@@ -1294,11 +1538,7 @@ end
 function SN.find(w, k)
   local R = SN.ROLE[k]
   if not SN.wanted(w, R) then return nil end
-  if R.korr and w.dev == 1 and w.snKorr then
-    local src = SN.get(R.korr)
-    local id = src and SN.call(src, "appId")
-    if src and (id == nil or id == R.korr) then return src, true end
-  end
+  -- 1.8: rohe Logger-Sensoren; die Korrektur rechnet Polarflug selbst (SN.TK)
   local desc = k == "vario" and w.dev == 1
   for _, id in ipairs(R.ids) do
     for j = 0, 15 do
@@ -1331,7 +1571,7 @@ end
 
 function SN.fill(w, force)
   if (w.dev or 0) < 1 then return end
-  w.snKorr = w.dev == 1 and SN.korrFile()
+  w.snKorr = w.dev == 1 and SN.korrFile(w)
   for _, k in ipairs(SN.KEYS) do SN.fillKey(w, k, force) end
   w.snI, w.snNext = 0, nil
 end
@@ -1356,7 +1596,8 @@ function SN.summary(w)
       local src = w[k]
       if SN.isSet(src) then
         local t = R.lbl
-        if R.korr and SN.call(src, "appId") == R.korr then t = R.lbl .. " (" .. R.kname .. ")" end
+        if R.korr and SN.isKorrSensor(src, R) then t = R.lbl .. " (" .. R.kname .. ")"
+        elseif R.korr and SN.korrOn(w, k) then t = R.lbl .. " (korrigiert)" end
         fr[#fr + 1] = t
       elseif k ~= "satSrc" then mi[#mi + 1] = R.lbl end
     end
@@ -1456,9 +1697,20 @@ local function wakeup(w)
   end
 
   SN.step(w, now)       -- 1.6: leere Quellen des Sensor-Geraets nachsuchen
+  -- 1.9: Ansicht ueber Schalter (nur beim Umlegen, Knopf im Bild bleibt)
+  local vsw = validSource(w.viewSw) and readNumber(w.viewSw)
+  if vsw ~= nil and vsw ~= false then
+    local on = vsw > 0
+    if on ~= w.viewSwOn then w.viewSwOn = on; w.view = on and 2 or 1; lcd.invalidate() end
+  end
+  -- 1.8: Korrektur-Datei am Boden alle 60 s neu lesen (UEBERNEHMEN in der TEK-Kalibrierung)
+  if w.dev == 1 and (w.tasS or 0) < 5 and now - (w.korrT or -1e9) >= 60 then w.snKorr = SN.korrFile(w) end
 
   -- Hoehe: GPS-Hoehe, sonst aus dem Vario aufintegriert (wie Sollfahrt)
   local vario = readNumber(w.vario)
+  if vario ~= nil and w.korrV then                  -- 1.8 TEK korr.; V2: gelernter Vario-Faktor pro Modell wie SkyNavigator
+    vario = MM_TEK.applyVario(vario, w.korrV.varioFactor, SN.korrOn(w, "vario") and SN.TK.corr(w) or 0)
+  end
   w.varioNow = vario
   local alt = readNumber(w.gpsAlt)
   if alt == nil then
@@ -1576,7 +1828,7 @@ local function paintHead(w, W, now)
     local ask = w.saveAsk and now - w.saveAsk < 4
     lcd.color(ask and C.ORANGE or rgb(60, 60, 60))
     lcd.drawFilledRectangle(sb.x, sb.y, sb.w, sb.h)
-    drawT(sb.x, sb.y + math.floor((sb.h - textHeight(FONT_XS)) / 2), sb.w, ask and "SICHER?" or "-> polaren.lua",
+    drawT(sb.x, sb.y + math.floor((sb.h - textHeight(FONT_XS)) / 2), sb.w, ask and "SICHER?" or "SPEICHERN",
       FONT_XS, ask and C.BG or (ready and WHITE or C.DIM), "c")
   end
   local st, sc = (w.reason or "keine Daten"), C.DIM
@@ -1604,7 +1856,11 @@ local function paintFoot(w, W, H, now)
   elseif w.annErr then rt, rc = "ANSAGE: " .. string.sub(w.annErr, 1, 40), C.RED
   elseif w.saveErr then rt, rc = "SPEICHERN: " .. string.sub(w.saveErr, 1, 40), C.RED
   elseif w.satN and w.satN < 6 and w.gpsOk then rt, rc = string.format("GPS %d SAT  |  %s", w.satN, rt), C.ORANGE
-  elseif w.annText and now - (w.annT or 0) < 4 then rt = w.annText .. "  |  " .. rt end
+  elseif w.annText and now - (w.annT or 0) < 4 then rt = w.annText .. "  |  " .. rt
+  else
+    local kt, kok = SN.korrText(w)                     -- 1.8: sichtbar, ob die TEK-Korrektur wirkt
+    if kt then rt, rc = kt .. "  |  " .. rt, kok and C.GREEN or C.ORANGE end
+  end
   drawT(W / 2, y, W / 2 - m, rt, FONT_XS, rc, "r")
   return xsH + 6
 end
@@ -1740,7 +1996,7 @@ local function paintPolar(w, W, top, bot)
   end
   -- Legende
   local ly = py0 + 2
-  if sp then drawT(px0 + 4, ly, 200, "alt: polaren.lua", FONT_XS, C.OLD, "l"); ly = ly + xsH end
+  if sp then drawT(px0 + 4, ly, 200, w.storedFlug and "alt: letzte Messung" or "alt: App-Polare", FONT_XS, C.OLD, "l"); ly = ly + xsH end
   if np then drawT(px0 + 4, ly, 300, np.merged and "neu: Messung + alte ausserhalb" or "neu: wuerde geschrieben", FONT_XS, C.NEW, "l") end
   -- Klassen-Mediane
   lcd.color(WHITE)
@@ -1824,7 +2080,7 @@ local function event(w, category, value, x, y)
       elseif w.saveAsk and now - w.saveAsk < 4 then
         w.saveAsk = nil
         local msg, err = writeMeasuredPolar(w)
-        w.saveMsg, w.saveMsgErr, w.saveMsgT = msg or ("polaren.lua: " .. tostring(err)), msg == nil, now
+        w.saveMsg, w.saveMsgErr, w.saveMsgT = msg or ("Speichern: " .. tostring(err)), msg == nil, now
       else
         w.saveAsk = now
       end
@@ -1898,6 +2154,31 @@ local function configure(w)
   addNumber(w, "Ansage-Verzoegerung (0.1 s)", "annDelay", 0, 100)
   addNumber(w, "Mindestfahrt Ansage (km/h)", "minSpeed", 0, 100)
 
+  -- 1.9: Messung speichern hier (im Bild: Polare-Ansicht, zweimal tippen)
+  line = form.addLine("Messung als Polare")
+  form.addStaticText(line, form.getFieldSlots(line)[0], w.polarFit and string.format("Kurve aus %d Punkten bereit", #w.pv)
+    or "noch keine Kurve")
+  if w.saveMsg and w.saveMsgCfg then
+    line = form.addLine("")
+    form.addStaticText(line, form.getFieldSlots(line)[0], w.saveMsg)
+  end
+  line = form.addLine("Messung speichern (polaren_flug.lua)")
+  if form.addTextButton then
+    form.addTextButton(line, nil, "SPEICHERN", function()
+      local now = os.clock()
+      if not w.polarFit then
+        w.saveMsg, w.saveMsgErr = "Noch keine Kurve zum Speichern", true
+      else
+        local msg, err = writeMeasuredPolar(w)
+        w.saveMsg, w.saveMsgErr = msg or ("Speichern: " .. tostring(err)), msg == nil
+      end
+      w.saveMsgT, w.saveMsgCfg = now, true
+      rebuild()
+      return true
+    end)
+  end
+  addSource(w, "Ansicht-Schalter (aktiv = Polare)", "viewSw")
+
   line = form.addLine("Messpunkte")
   form.addStaticText(line, form.getFieldSlots(line)[0], string.format("%d (%s)", #w.pv, fileName(w)))
   line = form.addLine("Messpunkte loeschen")
@@ -1937,6 +2218,7 @@ local function read(w)
     w.airUnit = (type(au) == "number") and au or 1
     w.crsSrc = validSource(storage.read("crsSrc"))
     w.satSrc = validSource(storage.read("satSrc"))
+    w.viewSw = validSource(storage.read("viewSw"))   -- 1.9
   end
   w.cntSig = nil
   SN.fill(w, false)          -- 1.6: leere Felder des Sensor-Geraets fuellen
@@ -1954,6 +2236,7 @@ local function write(w)
   storage.write("airUnit", w.airUnit or 1)
   storage.write("crsSrc", w.crsSrc)
   storage.write("satSrc", w.satSrc)
+  storage.write("viewSw", w.viewSw)                 -- 1.9
 end
 
 local function init()
