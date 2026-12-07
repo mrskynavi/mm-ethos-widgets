@@ -1,5 +1,5 @@
 -- @widget  SkyNavigator
--- @version 1.58
+-- @version 1.59
 -- SkyNavigator: GPS-Triangle-Navigation fuer Ethos -- Vollbild-Widget mit Tonausgabe.
 --
 -- Die Aufgaben (Dreiecke) kommen aus dem MM Flight Analyzer, Tab "SkyNavigator": Die App schreibt
@@ -40,10 +40,10 @@
 -- MC-Feld schaltet zwischen festem MC und MC ZEIT; mit MC-Poti: Anschlag oben = MC ZEIT). Im Bart: ab welcher Hoehe der Endanflug ohne Bart reicht.
 --
 -- IGC: Das Widget schreibt ab dem Scharfschalten bzw. Abheben (mit 90 s Vorlauf) eine IGC-Datei nach
--- scripts/skynav/fluege/ (1 Hz, I-Record SUS, LTSK, C-Records, E-Records PEV/STA/TPC/FIN/STP,
+-- scripts/skynav/fluege/ (1 Hz, I-Record SUS und TAS = Fahrt Staudruck km/h, 000 ohne Fahrtmesser, LTSK, C-Records, E-Records PEV/STA/TPC/FIN/STP,
 -- G-Record). Die App holt sie beim naechsten Sync ins Archiv und wertet sie aus.
 
-local VERSION = "1.58"
+local VERSION = "1.59"
 local KMH = 3.6
 local G = 9.81
 local STORE_VER = 1
@@ -963,7 +963,9 @@ local function bRecord(w, f)
   local alt = math.floor((f.msl or 0) + 0.5)
   local pAlt = math.floor((f.pmsl or f.msl or 0) + 0.5)
   local sus = math.floor((f.clk % 1) * 100) % 100
-  return string.format("B%s%s%s%s%05d%05d%02d", hms(f.utc), igcLat(f.lat), igcLon(f.lon), f.valid and "A" or "V", pAlt, alt, sus)
+  -- 1.59: gemessene Fahrt (Staudruck, TAS km/h) fuer die App; ohne Fahrtmesser 000 (GPS-Fahrt rechnet die App selbst)
+  local tas = (w.asOk and w.asTas) and math.min(math.floor(w.asTas * KMH + 0.5), 999) or 0
+  return string.format("B%s%s%s%s%05d%05d%02d%03d", hms(f.utc), igcLat(f.lat), igcLon(f.lon), f.valid and "A" or "V", pAlt, alt, sus, tas)
 end
 
 local function writeFile(path, mode, text)
@@ -1054,7 +1056,7 @@ local function igcOpen(w, f)
   igcAdd(w, "HFGPSRECEIVER:" .. (w.gpsName or "Telemetrie-GPS") .. ",,max10000m")
   igcAdd(w, "HFCIDCOMPETITIONID:" .. (w.compId or ""))
   igcAdd(w, "HFCCLCOMPETITIONCLASS:" .. string.upper(T.cls or ""))
-  igcAdd(w, "I013637SUS")
+  igcAdd(w, "I023637SUS3840TAS")
   igcAdd(w, "LPilotID:" .. (w.pilotId or ""))
   igcAdd(w, "LProtocolVersion02.0")
   for _, l in ipairs(rctLines(T)) do igcAdd(w, "LTSK:" .. l) end
