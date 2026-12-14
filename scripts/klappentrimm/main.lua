@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.1
+-- @version 1.2
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -184,29 +184,27 @@ end
 -- <<< END shared/tek.lua
 --
 -- Idee (Konzept 14.12.2026, Christoph):
---   Ein Geber ("Speed-Schieber") laeuft linear ueber die Fahrt: -100 % = vMin, +100 % = vMax.
---   Zwei Ethos-Kurven ueber diesem Geber machen die Mischung, ganz ohne Lua im Steuerweg:
---     "KT Klappe" (Woelbklappen, Punkte aus der Klappenschar des Plane-Analyzers)
---     "KT Hoehe"  (Hoehenruder, Punkte alle 10 km/h, Startwerte aus der Schar relativ zu vRef)
---   Die Mischer legt man in Ethos selbst an (Quelle = Schieber, Kurve = KT Klappe / KT Hoehe).
---   Im Testflug fliegt man Punkt fuer Punkt und trimmt mit der normalen Hoehentrimmung. Das Widget merkt sich
---   pro Punkt die Trimmstellung, sobald das Modell eingetrimmt ist (Schieber auf dem Punkt, Knueppel neutral,
---   Fahrt 5 s innerhalb +-2 km/h der Soll-Fahrt). Am Boden schreibt UEBERNEHMEN (Konfiguration) die
---   Trimmung in die Punkte von KT Hoehe; danach Trimmung auf Mitte stellen.
--- Reglement: Die Klappe folgt nur dem Schieber des Piloten, die Fahrt stellt nie eine Klappe (keine Automatik).
---   Im Wettbewerb tragen allein die beiden Ethos-Kurven die Schar, dieses Widget muss dann nicht laufen.
--- Trimmung: Lua kann die Trimmung nur lesen. Gespeichert wird sie in % des Trimmwegs; in Kurven-% wird sie erst
---   beim Uebernehmen umgerechnet (Eichung in der Konfiguration: Trimmung verstellen, Ausgang Hoehenruder-Kanal).
+--   Ein Geber ("Speed-Regler") laeuft linear ueber die Fahrt: -100 % = vMin, +100 % = vMax. Die Klappen- und die
+--   Hoehenkurve ueber diesem Geber stellt der Pilot in Ethos selbst ein (Werte aus dem Plane-Analyzer). Lua ist nie
+--   im Steuerweg.
+--   Im Testflug fliegt man Punkt fuer Punkt (Vorgabe alle 10 km/h) und trimmt mit der normalen Hoehentrimmung. Das
+--   Widget merkt sich pro Punkt die Trimmstellung, sobald das Modell eingetrimmt ist (Geber auf dem Punkt, Knueppel
+--   neutral, Fahrt 5 s innerhalb +-2 km/h der Soll-Fahrt). Es gilt immer der zuletzt geflogene Wert. Am Boden
+--   schreibt UEBERNEHMEN (Konfiguration) die Trimmung in die gewaehlte Hoehenkurve, in den Kurvenpunkt mit dem
+--   gleichen Geberweg (x); danach Trimmung auf Mitte stellen.
+-- 1.2 (Christoph 14.12.): keine Klappenschar mehr im Widget, die Kurven stellt der Pilot selbst ein.
+-- Reglement: Die Klappe folgt nur dem Geber des Piloten, die Fahrt stellt nie eine Klappe (keine Automatik).
+-- Trimmung: Lua kann die Trimmung nur lesen. Gespeichert wird sie in % des Trimmwegs; in Kurven-% wird sie
+--   ueber die Eichung umgerechnet (Trimmung verstellen, Ausgang Hoehenruder-Kanal) und den Mischer-Anteil.
 -- Fahrt: SM GPS-Logger 3 (automatisch gesucht) oder Quelle von Hand; mit scripts/tekkal/korrektur_<Modell>.txt
 --   wird die rohe Logger-Fahrt mit airK korrigiert (shared/tek.lua, gleich wie SkyNavigator und Polarflug).
--- Dateien (scripts/klappentrimm/): schar_<Modell>.lua (sonst schar.lua) = Klappenschar,
---   korr_<Modell>.txt = erflogene Trimmung pro Punkt, alt_<Modell>.txt = Kurve KT Hoehe vor dem letzten Schreiben.
--- Am Sender ungetestet (Curve:point, Trimm-Quelle, Kurven-Einheit): siehe Konfiguration "Pruefen".
+-- Dateien (scripts/klappentrimm/): korr_<Modell>.txt = erflogene Trimmung pro Punkt,
+--   alt_<Modell>.txt = Hoehenkurve vor dem letzten Schreiben (RUECKGAENGIG).
+-- Am Sender ungetestet (Curve:point, Trimm-Quelle, Kurven-Einheit).
 
 local KMH = 3.6
 local STORE_VER = 1
 local DIRS = {"/scripts/klappentrimm/", "scripts/klappentrimm/", "../klappentrimm/", ""}
-local NAME_K, NAME_H = "KT Klappe", "KT Hoehe"
 
 -- Reihenfolge nur am Ende erweitern: Ethos-Storage arbeitet nach Aufrufreihenfolge.
 local SOURCE_KEYS = {"sl", "st", "tr", "ch", "air"}
@@ -219,16 +217,17 @@ local NUM_DEFS = {
   {key = "cap",     def = 20},   -- Fangbereich um die Punktmitte (0.1 % Schieberweg)
   {key = "stabS",   def = 5},    -- so lange ruhig = eingetrimmt (s)
   {key = "stabV",   def = 2},    -- erlaubte Abweichung von der Soll-Fahrt (km/h)
-  {key = "kDeg",    def = 200},  -- Klappe: Grad bei 100 % (0.1 Grad)
-  {key = "hDeg",    def = 200},  -- Hoehenruder: Grad bei 100 % (0.1 Grad)
-  {key = "kSign",   def = 1},    -- 1 Grad positiv = Kurve positiv, 2 umgekehrt
-  {key = "hSign",   def = 1},
-  {key = "vRef",    def = 90},   -- Bezugsfahrt: dort ist KT Hoehe 0 (km/h)
-  {key = "kPts",    def = 21},   -- Punkte von KT Klappe
-  {key = "hW",      def = 100},  -- Mischer-Anteil von KT Hoehe auf den Hoehen-Kanal (%), negativ = umgekehrt
+  {key = "x1",      def = 0},    -- 1.0/1.1 (Klappenschar), frei
+  {key = "x2",      def = 0},
+  {key = "x3",      def = 0},
+  {key = "x4",      def = 0},
+  {key = "x5",      def = 0},
+  {key = "x6",      def = 0},
+  {key = "hW",      def = 100},  -- Mischer-Anteil der Hoehenkurve auf den Hoehen-Kanal (%), negativ = umgekehrt
   {key = "trimG",   def = 0},    -- Eichung: Kanal-% pro Trimm-% x 1000 (0 = nicht geeicht)
   {key = "cUnit",   def = 1},    -- Kurvenwerte in Lua: 1 Prozent, 2 Zehntelprozent, 3 1024 = 100 %
   {key = "tones",   def = 1},    -- 1 Toene/Ansage ein, 2 aus
+  {key = "hCurve",  def = -1},   -- 1.2: Hoehenkurve (Ethos-Index ab 0), -1 = keine
 }
 
 local function clamp(x, lo, hi) if x < lo then return lo elseif x > hi then return hi end return x end
@@ -331,45 +330,6 @@ local function writeText(name, text)
   return false
 end
 
--- Klappenschar: return {punkte = {{v = km/h, k = Klappe Grad, h = Hoehe Grad}, ...}}
-local function parseSchar(text)
-  if type(text) ~= "string" then return nil end
-  local ok, t = false, nil
-  if load then
-    local okL, fn = pcall(load, text, "schar", "t", {})
-    if okL and fn then ok, t = pcall(fn) end
-  end
-  if not (ok and type(t) == "table") then return nil end
-  local pts = {}
-  for _, p in ipairs(t.punkte or t.points or t) do
-    if type(p) == "table" then
-      local v, k, h = tonumber(p.v or p[1]), tonumber(p.k or p[2]), tonumber(p.h or p[3])
-      if v and k and h then pts[#pts + 1] = {v = v, k = k, h = h} end
-    end
-  end
-  if #pts < 2 then return nil end
-  table.sort(pts, function(a, b) return a.v < b.v end)
-  return pts
-end
-
-local function loadSchar(m)
-  local text, path = readText("schar_" .. fileTag(m) .. ".lua")
-  if not text then text, path = readText("schar.lua") end
-  local pts = parseSchar(text)
-  if not pts then return nil, path end
-  return pts, path
-end
-
--- Wert der Schar bei Fahrt v (linear, an den Enden festgehalten); key "k" oder "h"
-local function scharAt(pts, v, key)
-  if v <= pts[1].v then return pts[1][key] end
-  for i = 2, #pts do
-    local a, b = pts[i - 1], pts[i]
-    if v <= b.v then return a[key] + (v - a.v) / (b.v - a.v) * (b[key] - a[key]) end
-  end
-  return pts[#pts][key]
-end
-
 -- erflogene Trimmung: Zeilen "v=45;c=-1.25;n=3" (c in % Trimmweg, zuletzt geflogener Wert)
 local function loadKorr(m)
   local text = readText("korr_" .. fileTag(m) .. ".txt")
@@ -399,15 +359,24 @@ end
 local CU = {1, 10, 10.24}
 local function cScale(w) return CU[w.cUnit or 1] or 1 end
 
-local function curveGet(name, create)
-  if not (model and model.getCurve) then return nil end
-  local ok, c = pcall(model.getCurve, name)
+-- alle Kurven des Modells: {{Name, Index}, ...}
+local function curveList()
+  local out = {}
+  if not (model and model.getCurve) then return out end
+  for i = 0, 99 do
+    local ok, c = pcall(model.getCurve, i)
+    if not (ok and c) then break end
+    local n = srcCall(c, "name")
+    out[#out + 1] = {(type(n) == "string" and n ~= "") and n or ("Kurve " .. (i + 1)), i}
+  end
+  return out
+end
+
+local function hCurve(w)
+  if not (w.hCurve and w.hCurve >= 0 and model and model.getCurve) then return nil end
+  local ok, c = pcall(model.getCurve, w.hCurve)
   if ok and c then return c end
-  if not (create and model.createCurve) then return nil end
-  ok, c = pcall(model.createCurve)
-  if not (ok and c) then return nil end
-  pcall(c.name, c, name)
-  return c
+  return nil
 end
 
 -- Index der Kurvenpunkte: 0 (wie model.getCurve) oder 1; beim ersten Lesen bestimmt
@@ -418,6 +387,7 @@ local function pointRead(c, i)
   return nil
 end
 
+-- Punkte {x, y} in % (-100..100)
 local function curveRead(w, c)
   if not c then return nil end
   local n = srcCall(c, "pointsCount")
@@ -426,32 +396,31 @@ local function curveRead(w, c)
     IB = 0
     if not pointRead(c, 1) then IB = 1 end
   end
-  local ys, sc = {}, cScale(w)
+  local pts, sc = {}, cScale(w)
   for i = 1, n do
-    local _, y = pointRead(c, i)
+    local x, y = pointRead(c, i)
     if y == nil then return nil end
-    ys[i] = y / sc
+    pts[i] = {x / sc, y / sc}
   end
-  return ys
+  return pts
 end
 
--- ys in % (-100..100), gleichmaessig ueber den Geber verteilt
-local function curveWrite(w, c, ys)
+-- nur die y-Werte schreiben (x bleibt), danach zuruecklesen
+local function curveWrite(w, c, pts)
   if not c then return false end
-  local n = #ys
-  if rawget(_G, "CURVE_TYPE_CUSTOM") then pcall(c.type, c, CURVE_TYPE_CUSTOM) end
-  pcall(c.pointsCount, c, n)
-  pcall(c.smooth, c, -1)
   local sc = cScale(w)
-  if IB == nil then IB = 0 end
-  for i = 1, n do
-    local x = -100 + 200 * (i - 1) / (n - 1)
-    pcall(c.point, c, i - 1 + IB, x * sc, clamp(ys[i], -100, 100) * sc)
-  end
+  for i, p in ipairs(pts) do pcall(c.point, c, i - 1 + (IB or 0), p[1] * sc, clamp(p[2], -100, 100) * sc) end
   local back = curveRead(w, c)
-  if not back or #back ~= n then return false end
-  for i = 1, n do if math.abs(back[i] - clamp(ys[i], -100, 100)) > 0.6 then return false end end
+  if not back or #back ~= #pts then return false end
+  for i = 1, #pts do if math.abs(back[i][2] - clamp(pts[i][2], -100, 100)) > 0.6 then return false end end
   return true
+end
+
+-- Kurvenpunkt mit Geberweg x (+-1 %)
+local function pointAt(pts, x)
+  if not pts then return nil end
+  for i, p in ipairs(pts) do if math.abs(p[1] - x) <= 1 then return i end end
+  return nil
 end
 
 -- ---------------------------------------------------------------- Zustand
@@ -473,7 +442,6 @@ local function newState(w)
   S = {model = m, P = grid(w), K = loadKorr(m), lockI = nil, stT = 0, ok = false, sample = nil,
     flying = false, lowT = 0, iasF = nil, slope = 0, trendT = 0, trend = 0, lastT = nil, msg = nil, saveT = 0,
     gridKey = w.vMin .. "/" .. w.vMax .. "/" .. w.step}
-  S.schar, S.scharPath = loadSchar(m)
 end
 
 -- Sensor (nur Fahrt), wie TEK-Kalibrierung/Polarflug: AppID 0x0A00 mit Instanz 0..15, sonst Ethos-Name
@@ -521,8 +489,12 @@ local function trimToCurve(w, c)
   if not w.trimG or w.trimG == 0 or not w.hW or w.hW == 0 then return nil end
   return c * w.trimG / 1000 * 100 / w.hW
 end
--- Kurven-% -> Grad Hoehenruder
-local function curveToDeg(w, y) return y / 100 * (w.hDeg / 10) * (w.hSign == 2 and -1 or 1) end
+-- Hoehenkurve fuer die Anzeige (alle 3 s neu gelesen)
+local function hPoints(w, now)
+  if S.hcT and now - S.hcT < 3 then return S.hc end
+  S.hcT, S.hc = now, curveRead(w, hCurve(w))
+  return S.hc
+end
 
 local function korrOf(v) return S and S.K[v] end
 
@@ -613,69 +585,48 @@ end
 
 -- ---------------------------------------------------------------- Konfig-Aktionen
 
--- Startwerte der Kurven aus der Schar (Kurven-% je Punkt)
-local function scharCurves(w, pts)
-  local ks, hs = {}, {}
-  local nk = clamp(w.kPts or 21, 2, 41)
-  local ksg, hsg = (w.kSign == 2 and -1 or 1), (w.hSign == 2 and -1 or 1)
-  for i = 1, nk do
-    local v = w.vMin + (w.vMax - w.vMin) * (i - 1) / (nk - 1)
-    ks[i] = ksg * scharAt(pts, v, "k") / (w.kDeg / 10) * 100
-  end
-  local h0 = scharAt(pts, w.vRef, "h")
-  for i, p in ipairs(grid(w)) do hs[i] = hsg * (scharAt(pts, p.v, "h") - h0) / (w.hDeg / 10) * 100 end
-  return ks, hs
-end
-
-local function backupH(w)
-  local c = curveGet(NAME_H, false)
-  local ys = curveRead(w, c)
-  if not ys then return end
+local function backupH(w, pts)
   local t = {}
-  for i, y in ipairs(ys) do t[i] = string.format("%.2f", y) end
-  writeText("alt_" .. fileTag() .. ".txt", table.concat(t, ";") .. "\n")
-end
-
-local function createCurves(w)
-  local pts = S and S.schar
-  if not pts then return "Keine Klappenschar (schar_" .. fileTag() .. ".lua oder schar.lua)" end
-  local ks, hs = scharCurves(w, pts)
-  backupH(w)
-  local okK = curveWrite(w, curveGet(NAME_K, true), ks)
-  local okH = curveWrite(w, curveGet(NAME_H, true), hs)
-  if okK and okH then return string.format("Angelegt: %s %d Punkte, %s %d Punkte", NAME_K, #ks, NAME_H, #hs) end
-  return "NICHT sicher geschrieben (" .. (okK and "" or NAME_K .. " ") .. (okH and "" or NAME_H) .. "): Kurven in Ethos pruefen"
+  for i, p in ipairs(pts) do t[i] = string.format("%.2f:%.2f", p[1], p[2]) end
+  writeText("alt_" .. fileTag() .. ".txt", tostring(w.hCurve) .. "\n" .. table.concat(t, ";") .. "\n")
 end
 
 local function takeOver(w)
   if not S then return "Noch nichts gemessen" end
   if S.flying then return "Nur am Boden" end
   if not w.trimG or w.trimG == 0 then return "Zuerst Trimmung eichen" end
-  local c = curveGet(NAME_H, false)
-  local ys = curveRead(w, c)
-  if not ys then return "Kurve " .. NAME_H .. " nicht gefunden: zuerst KURVEN ANLEGEN" end
-  local P = S.P
-  if #ys ~= #P then return string.format("%s hat %d Punkte, Fahrtbereich %d: Kurven neu anlegen", NAME_H, #ys, #P) end
-  backupH(w)
-  local n = 0
-  for i, p in ipairs(P) do
-    local e = S.K[p.v]
-    if e and e.n > 0 then ys[i] = ys[i] + (trimToCurve(w, e.c) or 0); n = n + 1 end
+  local c = hCurve(w)
+  local pts = curveRead(w, c)
+  if not pts then return "Hoehenkurve waehlen (Konfiguration HOEHENKURVE)" end
+  local new, n, miss = {}, 0, {}
+  for i, p in ipairs(pts) do new[i] = {p[1], p[2]} end
+  for _, g in ipairs(S.P) do
+    local e = S.K[g.v]
+    if e and e.n > 0 then
+      local i = pointAt(pts, g.x)
+      if i then new[i][2] = new[i][2] + (trimToCurve(w, e.c) or 0); n = n + 1
+      else miss[#miss + 1] = tostring(g.v) end
+    end
   end
+  if #miss > 0 then return "Kein Kurvenpunkt fuer " .. table.concat(miss, ", ") .. " km/h: Punkte der Kurve pruefen" end
   if n == 0 then return "Noch kein Punkt erflogen" end
-  if not curveWrite(w, c, ys) then return "Schreiben NICHT bestaetigt: Kurve in Ethos pruefen, Messungen bleiben" end
-  S.K = {}
+  backupH(w, pts)
+  if not curveWrite(w, c, new) then return "Schreiben NICHT bestaetigt: Kurve in Ethos pruefen, Messungen bleiben" end
+  S.K, S.hcT = {}, nil
   saveKorr(S.model, S.K)
-  return string.format("%d Punkte in %s uebernommen. Jetzt Hoehentrimmung auf MITTE stellen!", n, NAME_H)
+  return string.format("%d Punkte uebernommen. Jetzt Hoehentrimmung auf MITTE stellen!", n)
 end
 
 local function undoH(w)
   local text = readText("alt_" .. fileTag() .. ".txt")
   if not text then return "Keine Sicherung vorhanden" end
-  local ys = {}
-  for y in text:gmatch("([%-%d%.]+)") do ys[#ys + 1] = tonumber(y) end
-  if #ys < 2 then return "Sicherung leer" end
-  if curveWrite(w, curveGet(NAME_H, true), ys) then return "Kurve " .. NAME_H .. " zurueckgesetzt" end
+  local idx = tonumber(text:match("^(%-?%d+)"))
+  local pts = {}
+  for x, y in text:gmatch("([%-%d%.]+):([%-%d%.]+)") do pts[#pts + 1] = {tonumber(x), tonumber(y)} end
+  if #pts < 2 or not idx then return "Sicherung leer" end
+  local ok, c = pcall(model.getCurve, idx)
+  if not (ok and c) then return "Kurve der Sicherung fehlt" end
+  if curveWrite(w, c, pts) then if S then S.hcT = nil end; return "Hoehenkurve zurueckgesetzt" end
   return "Zuruecksetzen NICHT bestaetigt"
 end
 
@@ -734,7 +685,7 @@ local function cellLabel(w, v)
   local e = korrOf(v)
   if not (e and e.n > 0) then return nil end
   local y = trimToCurve(w, e.c)
-  if y then return string.format("%+.1f\194\176", curveToDeg(w, y)) end
+  if y then return string.format("%+.1f%%", y) end
   return string.format("%+.0fT", e.c)
 end
 
@@ -788,12 +739,10 @@ local function paintFlight(w, Wd, Hd, top)
   txt(10, y1, "SOLL km/h", FONT_XS, C.DIM)
   txt(10, y1 + fXS, s.soll and string.format("%.0f", s.soll) or "--", fBig, C.TXT)
   local yL = y1 + fXS + bH + 2
-  if s.schar and s.soll then
-    local k = scharAt(s.schar, s.soll, "k")
-    local h = scharAt(s.schar, s.soll, "h") - scharAt(s.schar, w.vRef, "h")
-    txt(10, yL, string.format("Klappe %+.1f\194\176", k), FONT_S, C.TXT)
-    txt(10, yL + fS, string.format("Hoehe ber. %+.1f\194\176", h), FONT_S, C.TXT)
-  end
+  local hp = hPoints(w, os.clock())
+  local hi = hp and pointAt(hp, P[pi].x)
+  txt(10, yL, string.format("Punkt %d km/h", P[pi].v), FONT_S, C.TXT)
+  txt(10, yL + fS, hi and string.format("Kurve H %+.1f %%", hp[hi][2]) or "Kurve H --", FONT_S, hi and C.TXT or C.DIM)
   -- Mitte: Fahrt ist + Abweichung
   local cx = Wd / 2
   txt(cx, y1, "FAHRT IST", FONT_XS, C.DIM, "c")
@@ -860,11 +809,11 @@ local function paintGround(w, Wd, Hd, top)
   local rows = #P
   local rowH = math.max(fXS, math.floor((Hd - top - 2 * fS - 16) / (rows + 1)))
   local font = rowH >= fS and FONT_S or FONT_XS
-  local cols = {10, 70, 150, 230, 310}
-  local heads = {"km/h", "Klappe", "H ber.", "Korr.", "H neu"}
+  local cols = {10, 90, 190, 290}
+  local heads = {"km/h", "Kurve H", "Korr.", "neu"}
   for i, h in ipairs(heads) do txt(cols[i], top + 2, h, font, C.DIM) end
   local done = 0
-  local h0 = s.schar and scharAt(s.schar, w.vRef, "h") or 0
+  local hp = hPoints(w, os.clock())
   local pts = {}
   for i, p in ipairs(P) do
     local y = top + 2 + i * rowH
@@ -873,34 +822,31 @@ local function paintGround(w, Wd, Hd, top)
     if has then done = done + 1 end
     local cc = has and C.TXT or C.DIM
     txt(cols[1], y, tostring(p.v), font, cc)
-    if s.schar then
-      local hb = scharAt(s.schar, p.v, "h") - h0
-      txt(cols[2], y, string.format("%+.1f\194\176", scharAt(s.schar, p.v, "k")), font, cc)
-      txt(cols[3], y, string.format("%+.1f\194\176", hb), font, cc)
-      if has then
-        local yc = trimToCurve(w, e.c)
-        local dd = yc and curveToDeg(w, yc)
-        txt(cols[4], y, cellLabel(w, p.v), font, C.GN)
-        if dd then txt(cols[5], y, string.format("%+.1f\194\176", hb + dd), font, C.TXT); pts[#pts + 1] = {p.v, dd} end
-      else
-        txt(cols[4], y, "-", font, C.DIM); txt(cols[5], y, "offen", font, C.YE)
+    local hi = hp and pointAt(hp, p.x)
+    txt(cols[2], y, hi and string.format("%+.1f %%", hp[hi][2]) or "kein Pkt", font, hi and cc or C.YE)
+    if has then
+      local yc = trimToCurve(w, e.c)
+      txt(cols[3], y, cellLabel(w, p.v), font, C.GN)
+      if yc then
+        if hi then txt(cols[4], y, string.format("%+.1f %%", hp[hi][2] + yc), font, C.TXT) end
+        pts[#pts + 1] = {p.v, yc}
       end
-    elseif has then
-      txt(cols[4], y, cellLabel(w, p.v), font, C.GN)
+    else
+      txt(cols[3], y, "-", font, C.DIM); txt(cols[4], y, "offen", font, C.YE)
     end
   end
   -- Grafik Korrektur ueber Fahrt
   local gx0, gx1, gy0, gy1 = 400, Wd - 10, top + 4, Hd - 2 * fS - 14
   if gx1 - gx0 > 120 then
     lcd.color(C.DG); lcd.drawRectangle(gx0, gy0, gx1 - gx0, gy1 - gy0)
-    txt(gx0 + 6, gy0 + 3, "Korrektur Hoehe ueber Fahrt", FONT_XS, C.DIM)
+    txt(gx0 + 6, gy0 + 3, "Korrektur Kurve H ueber Fahrt", FONT_XS, C.DIM)
     local mid = (gy0 + gy1) / 2
     lcd.drawLine(gx0, math.floor(mid), gx1, math.floor(mid))
     local mx = 0.5
     for _, q in ipairs(pts) do mx = math.max(mx, math.abs(q[2])) end
     local X = function(v) return gx0 + 10 + (v - w.vMin) / math.max(w.vMax - w.vMin, 1) * (gx1 - gx0 - 20) end
     local Y = function(d) return mid - d / mx * (gy1 - gy0) * 0.4 end
-    txt(gx0 + 4, Y(mx) - fXS / 2, string.format("%+.1f\194\176", mx), FONT_XS, C.DIM)
+    txt(gx0 + 4, Y(mx) - fXS / 2, string.format("%+.1f %%", mx), FONT_XS, C.DIM)
     lcd.color(C.GN)
     for i, q in ipairs(pts) do
       lcd.drawFilledCircle(math.floor(X(q[1])), math.floor(Y(q[2])), 3)
@@ -923,8 +869,9 @@ local function paint(w)
   txt(6, 3, "TEST", FONT_S, C.YE)
   txt(70, 3, "KLAPPENTRIMM  " .. tostring(s.model or ""), FONT_S, C.CY)
   local right = s.flying and string.format("Punkt %d / %d", s.lockI or s.near or 0, #s.P) or "AM BODEN"
-  if not s.schar then right = "KEINE SCHAR" end
-  txt(Wd - 6, 3, right, FONT_S, s.schar and C.DIM or C.YE, "r")
+  local hc = hCurve(w)
+  if not hc then right = "KURVE H FEHLT" end
+  txt(Wd - 6, 3, right, FONT_S, hc and C.DIM or C.YE, "r")
   if s.flying or not s.hasAir then paintFlight(w, Wd, Hd, hh) else paintGround(w, Wd, Hd, hh) end
 end
 
@@ -987,35 +934,22 @@ local function configure(w)
   addNum(w, "Stabil nach (s)", "stabS", 2, 30)
   addNum(w, "Stabil innerhalb +- km/h", "stabV", 1, 10)
 
-  form.addLine("KLAPPENSCHAR")
+  form.addLine("HOEHENKURVE")
   local s = S
-  if s and s.schar then
-    line("  Datei", string.format("%s: %d Punkte, %d..%d km/h", tostring(s.scharPath or "?"), #s.schar,
-      math.floor(s.schar[1].v + 0.5), math.floor(s.schar[#s.schar].v + 0.5)))
-  else
-    line("  Datei", "fehlt: scripts/klappentrimm/schar_" .. fileTag() .. ".lua oder schar.lua")
-  end
-  addNum(w, "Klappe: Grad bei 100 % (0.1)", "kDeg", 10, 900)
-  addCh(w, "Klappe: Richtung", "kSign", {{"normal", 1}, {"umgekehrt", 2}})
-  addNum(w, "Hoehe: Grad bei 100 % (0.1)", "hDeg", 10, 900)
-  addCh(w, "Hoehe: Richtung", "hSign", {{"normal", 1}, {"umgekehrt", 2}})
-  addNum(w, "Bezugsfahrt (KT Hoehe = 0)", "vRef", 10, 400)
-  addNum(w, "Punkte KT Klappe", "kPts", 3, 41)
+  local cl = curveList()
+  cl[#cl + 1] = {"---", -1}
+  addCh(w, "Hoehenkurve (Speed-Regler)", "hCurve", cl)
   addCh(w, "Kurvenwerte in Lua", "cUnit", {{"Prozent", 1}, {"Zehntelprozent", 2}, {"1024 = 100 %", 3}})
-  if s and s.schar then
-    local ks, hs = scharCurves(w, s.schar)
-    line("  Pruefen in Ethos", string.format("%s P1 %+.1f %%, %s P1 %+.1f %%", NAME_K, ks[1], NAME_H, hs[1]))
-    local over = 0
-    for _, y in ipairs(ks) do over = math.max(over, math.abs(y)) end
-    for _, y in ipairs(hs) do over = math.max(over, math.abs(y)) end
-    if over > 100 then line("  ACHTUNG", string.format("bis %.0f %%: Grad bei 100 %% erhoehen, sonst abgeschnitten", over)) end
+  local hp = curveRead(w, hCurve(w))
+  if hp and s then
+    local miss = {}
+    for _, g in ipairs(s.P) do if not pointAt(hp, g.x) then miss[#miss + 1] = tostring(g.v) end end
+    line("  Punkte", string.format("%d, erster %+.0f/%+.1f %%", #hp, hp[1][1], hp[1][2]))
+    line("  Passend", #miss == 0 and string.format("alle %d Fahrten haben einen Kurvenpunkt", #s.P) or
+      ("kein Kurvenpunkt fuer " .. table.concat(miss, ", ") .. " km/h"))
+  elseif w.hCurve and w.hCurve >= 0 then
+    line("  Punkte", "nicht lesbar (Lua-Zugriff am Sender pruefen)")
   end
-  l = form.addLine("Kurven aus Schar anlegen")
-  form.addTextButton(l, nil, w.armK and "WIRKLICH?" or "ANLEGEN", function()
-    if not w.armK then w.armK = true
-    else w.armK = false; w.msg = createCurves(w) end
-    again()
-  end)
 
   form.addLine("TRIMMUNG EICHEN (am Boden)")
   line("  jetzt", string.format("Trimm %s, Kanal %s", s and s.trim and string.format("%+.1f %%", s.trim) or "--",
@@ -1080,6 +1014,5 @@ end
 
 local M = {init = init}
 M._test = {step = step, state = function() return S end, reset = function() S = nil end, create = create,
-  paint = paint, wakeup = wakeup, configure = configure, scharCurves = scharCurves, scharAt = scharAt,
-  parseSchar = parseSchar, takeOver = takeOver, createCurves = createCurves, undoH = undoH}
+  paint = paint, wakeup = wakeup, configure = configure, takeOver = takeOver, undoH = undoH, curveRead = curveRead}
 return M
