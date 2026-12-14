@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.0
+-- @version 1.1
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -370,7 +370,7 @@ local function scharAt(pts, v, key)
   return pts[#pts][key]
 end
 
--- erflogene Trimmung: Zeilen "v=45;c=-1.25;n=3" (c in % Trimmweg, Mittel der letzten Messungen)
+-- erflogene Trimmung: Zeilen "v=45;c=-1.25;n=3" (c in % Trimmweg, zuletzt geflogener Wert)
 local function loadKorr(m)
   local text = readText("korr_" .. fileTag(m) .. ".txt")
   local r = {}
@@ -590,13 +590,13 @@ local function step(w, now)
     -- eingetrimmt: Trimmstellung fuer diesen Punkt merken (waehrend es ruhig bleibt, laufend nachfuehren)
     local v = P[bi].v
     local e = s.K[v] or {c = 0, n = 0}
-    -- gleitendes Mittel ueber die letzten 5 Messungen; eine Messung = ein ruhiger Abschnitt
+    -- 1.1 (Christoph 14.12.): es gilt immer der zuletzt geflogene Wert; falsch -> Punkt nochmals fliegen
     if not s.sample then
-      s.sample = {c0 = e.c, k = math.min(e.n, 4)}
+      s.sample = true
       e.n = e.n + 1
       if (w.tones or 1) == 1 then tone(1500, 80); tone(1900, 80); haptic() end
     end
-    e.c = (s.sample.c0 * s.sample.k + s.trim) / (s.sample.k + 1)
+    e.c = s.trim
     s.K[v] = e
     s.ok = true
     s.state = "ok"
@@ -1044,16 +1044,6 @@ local function configure(w)
   form.addTextButton(l, nil, "UEBERNEHMEN", function() w.msg = takeOver(w); again() end)
   l = form.addLine("Letztes Uebernehmen")
   form.addTextButton(l, nil, "RUECKGAENGIG", function() w.msg = undoH(w); again() end)
-  w.delV = w.delV or (s and s.P[1] and s.P[1].v) or 0
-  local list = {}
-  if s then for _, p in ipairs(s.P) do list[#list + 1] = {tostring(p.v) .. " km/h", p.v} end end
-  l = form.addLine("Messung verwerfen")
-  form.addChoiceField(l, nil, list, function() return w.delV end, function(v) w.delV = v end)
-  l = form.addLine("")
-  form.addTextButton(l, nil, "PUNKT LOESCHEN", function()
-    if S then S.K[w.delV] = nil; saveKorr(S.model, S.K); w.msg = tostring(w.delV) .. " km/h geloescht" end
-    again()
-  end)
   addCh(w, "Toene und Ansage", "tones", {{"Ein", 1}, {"Aus", 2}})
   if w.msg ~= "" then line("MELDUNG", w.msg) end
 end
