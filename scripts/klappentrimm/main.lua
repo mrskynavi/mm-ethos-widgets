@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.2
+-- @version 1.3
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -194,8 +194,8 @@ end
 --   gleichen Geberweg (x); danach Trimmung auf Mitte stellen.
 -- 1.2 (Christoph 14.12.): keine Klappenschar mehr im Widget, die Kurven stellt der Pilot selbst ein.
 -- Reglement: Die Klappe folgt nur dem Geber des Piloten, die Fahrt stellt nie eine Klappe (keine Automatik).
--- Trimmung: Lua kann die Trimmung nur lesen. Gespeichert wird sie in % des Trimmwegs; in Kurven-% wird sie
---   ueber die Eichung umgerechnet (Trimmung verstellen, Ausgang Hoehenruder-Kanal) und den Mischer-Anteil.
+-- Trimmung: Lua kann die Trimmung nur lesen. Der Trimmwert in % wird 1:1 in den Kurvenpunkt geschrieben (1.3,
+--   Christoph); "Trimmwert in Kurve" (Vorgabe 100 %) nur, falls der Test am Sender eine Abweichung zeigt.
 -- Fahrt: SM GPS-Logger 3 (automatisch gesucht) oder Quelle von Hand; mit scripts/tekkal/korrektur_<Modell>.txt
 --   wird die rohe Logger-Fahrt mit airK korrigiert (shared/tek.lua, gleich wie SkyNavigator und Polarflug).
 -- Dateien (scripts/klappentrimm/): korr_<Modell>.txt = erflogene Trimmung pro Punkt,
@@ -224,10 +224,11 @@ local NUM_DEFS = {
   {key = "x5",      def = 0},
   {key = "x6",      def = 0},
   {key = "hW",      def = 100},  -- Mischer-Anteil der Hoehenkurve auf den Hoehen-Kanal (%), negativ = umgekehrt
-  {key = "trimG",   def = 0},    -- Eichung: Kanal-% pro Trimm-% x 1000 (0 = nicht geeicht)
+  {key = "trimG",   def = 0},    -- 1.0-1.2 Eichung, frei
   {key = "cUnit",   def = 1},    -- Kurvenwerte in Lua: 1 Prozent, 2 Zehntelprozent, 3 1024 = 100 %
   {key = "tones",   def = 1},    -- 1 Toene/Ansage ein, 2 aus
   {key = "hCurve",  def = -1},   -- 1.2: Hoehenkurve (Ethos-Index ab 0), -1 = keine
+  {key = "trimF",   def = 100},  -- 1.3: Trimmwert -> Kurvenpunkt in % (100 = 1:1)
 }
 
 local function clamp(x, lo, hi) if x < lo then return lo elseif x > hi then return hi end return x end
@@ -484,11 +485,8 @@ end
 
 local function sollAt(w, x) return w.vMin + (clamp(x, -100, 100) + 100) / 200 * (w.vMax - w.vMin) end
 
--- Trimm-% -> Kurven-% von KT Hoehe (nil ohne Eichung)
-local function trimToCurve(w, c)
-  if not w.trimG or w.trimG == 0 or not w.hW or w.hW == 0 then return nil end
-  return c * w.trimG / 1000 * 100 / w.hW
-end
+-- Trimm-% -> Kurven-% (1.3, Christoph 14.12.: 1:1, Faktor nur falls der Test am Sender eine Abweichung zeigt)
+local function trimToCurve(w, c) return c * (w.trimF or 100) / 100 end
 -- Hoehenkurve fuer die Anzeige (alle 3 s neu gelesen)
 local function hPoints(w, now)
   if S.hcT and now - S.hcT < 3 then return S.hc end
@@ -594,7 +592,6 @@ end
 local function takeOver(w)
   if not S then return "Noch nichts gemessen" end
   if S.flying then return "Nur am Boden" end
-  if not w.trimG or w.trimG == 0 then return "Zuerst Trimmung eichen" end
   local c = hCurve(w)
   local pts = curveRead(w, c)
   if not pts then return "Hoehenkurve waehlen (Konfiguration HOEHENKURVE)" end
@@ -772,7 +769,6 @@ local function paintFlight(w, Wd, Hd, top)
   txt(rx, yR, e and e.n > 0 and string.format("gespeichert %s  (%dx)", cellLabel(w, p.v), e.n) or "noch nicht erflogen", FONT_XS, C.DIM, "r")
   local neutral = s.stick == nil or math.abs(s.stick) <= 5
   txt(rx, yR + fXS + 2, neutral and "Knueppel neutral" or "Knueppel nicht neutral", FONT_XS, neutral and C.GN or C.YE, "r")
-  if not w.trimG or w.trimG == 0 then txt(rx, yR + 2 * fXS + 4, "Trimm nicht geeicht", FONT_XS, C.YE, "r") end
   -- Band: Zustand + Feinzeiger
   local st = STATE[s.state or "frei"] or STATE.frei
   local bc = C[st[3]]
@@ -924,12 +920,11 @@ local function configure(w)
   addSrc(w, "Klappen-Schieber (Speed-Regler)", "sl")
   addSrc(w, "Hoehenknueppel", "st")
   addSrc(w, "Hoehentrimmung", "tr")
-  addSrc(w, "Hoehenruder-Kanal (Eichung)", "ch")
 
   form.addLine("FAHRTBEREICH")
   addNum(w, "Schieber -100 % = km/h", "vMin", 10, 300)
   addNum(w, "Schieber +100 % = km/h", "vMax", 20, 400)
-  addNum(w, "Punkte KT Hoehe alle km/h", "step", 2, 50)
+  addNum(w, "Punkte alle km/h", "step", 2, 50)
   addNum(w, "Fangbereich +- (0.1 %)", "cap", 5, 100)
   addNum(w, "Stabil nach (s)", "stabS", 2, 30)
   addNum(w, "Stabil innerhalb +- km/h", "stabV", 1, 10)
@@ -951,30 +946,12 @@ local function configure(w)
     line("  Punkte", "nicht lesbar (Lua-Zugriff am Sender pruefen)")
   end
 
-  form.addLine("TRIMMUNG EICHEN (am Boden)")
-  line("  jetzt", string.format("Trimm %s, Kanal %s", s and s.trim and string.format("%+.1f %%", s.trim) or "--",
-    pct(w.ch) and string.format("%+.1f %%", pct(w.ch)) or "--"))
-  line("  Eichung", (w.trimG and w.trimG ~= 0) and string.format("%.3f Kanal-%% pro Trimm-%%", w.trimG / 1000) or "nicht geeicht")
-  l = form.addLine(w.calA and "2. Trimm mind. 10 Klicks verstellen" or "1. Knueppel und Schieber ruhig")
-  form.addTextButton(l, nil, w.calA and "PUNKT B" or "PUNKT A", function()
-    local t, c = pct(w.tr), pct(w.ch)
-    if not (t and c) then w.msg = "Trimmung und Hoehenruder-Kanal waehlen"; w.calA = nil
-    elseif not w.calA then w.calA = {t, c}; w.msg = "Punkt A gemerkt"
-    else
-      local dt = t - w.calA[1]
-      if math.abs(dt) < 2 then w.msg = "Trimmung zu wenig verstellt"
-      else w.trimG = math.floor((c - w.calA[2]) / dt * 1000 + 0.5); w.msg = "Geeicht" end
-      w.calA = nil
-    end
-    again()
-  end)
-
   form.addLine("ERFLOGEN")
   local done = 0
   if s then for _, p in ipairs(s.P) do local e = s.K[p.v]; if e and e.n > 0 then done = done + 1 end end end
   line("  Punkte", string.format("%d von %d erflogen", done, s and #s.P or 0))
-  addNum(w, "Mischer-Anteil KT Hoehe (%)", "hW", -200, 200)
-  l = form.addLine("Trimmung in KT Hoehe")
+  addNum(w, "Trimmwert in Kurve (%, 100 = 1:1)", "trimF", -200, 200)
+  l = form.addLine("Trimmung in Hoehenkurve")
   form.addTextButton(l, nil, "UEBERNEHMEN", function() w.msg = takeOver(w); again() end)
   l = form.addLine("Letztes Uebernehmen")
   form.addTextButton(l, nil, "RUECKGAENGIG", function() w.msg = undoH(w); again() end)
