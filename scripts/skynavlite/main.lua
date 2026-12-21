@@ -1,5 +1,5 @@
 -- @widget  SkyNav Lite
--- @version 0.3
+-- @version 0.4
 -- SkyNav Lite: GPS-Triangle-Training fuer Ethos mit nur einem GPS-Sensor. Gleicher Umfang wie
 -- SkyNav Lite fuer Jeti (mm-suite jeti-apps/skynav-lite): Dreieck mit Position und kurzer Spur,
 -- Piep bei Start, Wende und Runde, Strafe mit Einflughoehe/-speed, Auswertung der Runden, IGC.
@@ -20,9 +20,12 @@
 --   Konfiguration. Ohne Scharf-Schalter beginnt der Flug beim ersten Ueberfliegen der Startlinie.
 -- Koordinaten wie im SkyNavigator: GPS-Position in Grad (Breite/Laenge erst als Fix, wenn beide neu sind),
 -- Aufgaben mit lat/lon in Grad und lat6/lon6 als ganze Millionstel (wie feld.lua des Systemtools).
+-- Varioton: SkyNav Lite macht keinen eigenen, der Varioton kommt von Ethos (Sonderfunktion Vario abspielen).
+-- Damit er nicht stockt, haelt das Widget die Last klein (Bild 1x pro s, wenige lcd-Aufrufe) und piept nur
+-- bei Start, Wende und Runde kurz.
 -- Liest nur Telemetrie und Schalter, steuert nichts am Modell.
 
-local VERSION = "0.3"
+local VERSION = "0.4"
 local STORE_VER = 2
 local KMH = 3.6
 local M_PER_DEG = 111320
@@ -66,20 +69,26 @@ local function readNumber(s)
   return nil
 end
 
-local optLa, optLo
+-- wie im SkyNavigator: der Leseweg, der zuletzt eine Position lieferte (1 Tabelle, 2 Breite/Laenge einzeln),
+-- kommt zuerst; spart pro Aufruf eine Sensor-Lesung (~0.12 ms am Sender)
+local optLa, optLo, gpsRd
 local function readPosition(s)
   if not validSource(s) then return nil end
-  local ok, v = pcall(s.value, s)
-  if ok and type(v) == "table" then
-    local la, lo = v.lat or v.latitude or v[1], v.lon or v.lng or v.longitude or v[2]
-    if type(la) == "number" and type(lo) == "number" then return la, lo end
+  local opt = OPTION_LATITUDE and OPTION_LONGITUDE
+  if gpsRd ~= 2 or not opt then
+    local ok, v = pcall(s.value, s)
+    if ok and type(v) == "table" then
+      local la, lo = v.lat or v.latitude or v[1], v.lon or v.lng or v.longitude or v[2]
+      if type(la) == "number" and type(lo) == "number" then gpsRd = 1; return la, lo end
+    end
   end
-  if OPTION_LATITUDE and OPTION_LONGITUDE then
+  if opt then
     optLa = optLa or {options = OPTION_LATITUDE}
     optLo = optLo or {options = OPTION_LONGITUDE}
     local ok1, la = pcall(s.value, s, optLa)
     local ok2, lo = pcall(s.value, s, optLo)
-    if ok1 and ok2 and type(la) == "number" and type(lo) == "number" then return la, lo end
+    if ok1 and ok2 and type(la) == "number" and type(lo) == "number" then gpsRd = 2; return la, lo end
+    if gpsRd == 2 then gpsRd = nil end
   end
   return nil
 end
@@ -428,21 +437,24 @@ local function step(w, now, la, lo)
     igcOpen(w)
     igcB(w, la, lo, w.alt)
     beep(F.pen > 0 and "strafe" or "start")
+    w.dirty = true
     return
   end
   if F.state ~= "FLUG" then return end
   if now - F.tStart > T.work * 60 then
-    F.state = "ENDE"; igcClose(w); return
+    F.state = "ENDE"; igcClose(w); w.dirty = true; return
   end
   if F.next <= 3 and inSector(T, F.next, u, v) then
     F.next = F.next + 1
     beep("tp")
+    w.dirty = true
   end
   if crossed and F.next == 4 then
     local dt = now - F.lapStart
     F.laps[#F.laps + 1] = {t = dt, idx = 100 * F.dist / T.lap, kmh = T.lap / dt * KMH}
     F.lapStart, F.dist, F.next = now, 0, 1
     beep("runde")
+    w.dirty = true
   end
 end
 
@@ -509,38 +521,48 @@ local function wakeup(w)
       w.newLa, w.newLo, w.pendT = false, false, nil
       w.lastLa, w.lastLo = la, lo
       if w.task then step(w, now, la, lo) end
-      w.dirty = true
     end
   end
   -- Arbeitszeit um, auch ohne neuen GPS-Punkt (Modell gelandet, GPS steht)
   local F = w.F
   if F.state == "FLUG" and w.task and now - F.tStart > w.task.work * 60 then F.state = "ENDE"; igcClose(w); w.dirty = true end
   if w.igc and now - w.igc.t > 10 then igcFlush(w) end
-  -- Bild: bei neuem Punkt hoechstens 5 pro s, sonst jede Sekunde (Restzeit)
-  if (w.dirty and now - w.lastInv > 0.2) or now - w.lastInv > 1 then
+  -- Bild einmal pro Sekunde (Restzeit, Position); bei Ereignissen (Start, Wende, Runde, Seite) frueher.
+  -- Wenig Last, damit der Varioton von Ethos (Vario abspielen) nicht stockt: am Sender zaehlt die mittlere
+  -- Last des Widgets (SkyNavigator-Messung 20.11.2026: 10 ms pro Aufruf sauber, 20 ms hackt).
+  if (w.dirty and now - w.lastInv > 0.3) or now - w.lastInv >= 1 then
     w.dirty, w.lastInv = false, now
     lcd.invalidate()
   end
 end
 
 ----------------------------------------------------------------- Zeichnen
+-- Zeichnen sparsam: jeder lcd-Aufruf kostet am Sender ~0.19 ms. Farben einmal rechnen, Farbe und Schrift
+-- nur setzen, wenn sie wechseln, Schrifthoehen merken.
 local C = {}
+local D = {c = nil, f = nil, h = {}}
 local function rgb(r, g, b) return lcd.RGB(r, g, b) end
 local function colors()
+  if C.bg then return end
   C.bg, C.map, C.grid = rgb(18, 22, 28), rgb(30, 36, 44), rgb(70, 78, 90)
   C.dim, C.white, C.tri = rgb(150, 158, 168), rgb(255, 255, 255), rgb(175, 182, 190)
   C.green, C.sect, C.red = rgb(40, 200, 90), rgb(30, 90, 50), rgb(235, 60, 50)
   C.blue, C.yellow = rgb(60, 160, 255), rgb(235, 200, 0)
 end
 local function fl(v) return math.floor(v + 0.5) end
-local function col(c) lcd.color(c) end
+local function col(c) if c ~= D.c then D.c = c; lcd.color(c) end end
+local function font(f) if f ~= D.f then D.f = f; lcd.font(f) end end
 local function txt(x, y, s, f, c, align)
-  lcd.font(f)
-  if c then lcd.color(c) end
+  font(f)
+  if c then col(c) end
   local fl2 = (align == "r" and RIGHT) or (align == "c" and CENTERED) or LEFT
   lcd.drawText(fl(x), fl(y), s, fl2)
 end
-local function th(f) lcd.font(f); local _, h = lcd.getTextSize("0"); return h end
+local function th(f)
+  local h = D.h[f]
+  if not h then font(f); local _; _, h = lcd.getTextSize("0"); D.h[f] = h end
+  return h
+end
 local function mmss(s)
   if s < 0 then s = 0 end
   s = math.floor(s + 0.5)
@@ -562,8 +584,8 @@ local function drawMap(w, mw, H)
     if fly and F.next == k then
       col(C.sect)
       local px, py = x0 + r * math.cos(a1), y0 - r * math.sin(a1)
-      for i = 1, 6 do
-        local a = a1 + (a2 - a1) * i / 6
+      for i = 1, 3 do
+        local a = a1 + (a2 - a1) * i / 3
         local qx, qy = x0 + r * math.cos(a), y0 - r * math.sin(a)
         lcd.drawFilledTriangle(fl(x0), fl(y0), fl(px), fl(py), fl(qx), fl(qy))
         px, py = qx, qy
@@ -603,7 +625,7 @@ local function drawMap(w, mw, H)
     local function seg(x, y)
       local inn = x >= 1 and x <= mw - 2 and y >= 1 and y <= H - 2
       if inn and qx then
-        lcd.drawLine(fl(qx), fl(qy), fl(x), fl(y)); lcd.drawLine(fl(qx), fl(qy) + 1, fl(x), fl(y) + 1)
+        lcd.drawLine(fl(qx), fl(qy), fl(x), fl(y))
       end
       if inn then qx, qy = x, y else qx = nil end
     end
@@ -785,6 +807,7 @@ local function drawEval(w, W, H)
 end
 
 local function paint(w)
+  D.c, D.f = nil, nil                       -- Zustand von Ethos zwischen den Bildern unbekannt
   colors()
   local W, H = lcd.getWindowSize()
   col(C.bg); lcd.drawFilledRectangle(0, 0, W, H)
