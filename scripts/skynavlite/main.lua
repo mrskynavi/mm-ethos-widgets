@@ -1,5 +1,5 @@
 -- @widget  SkyNav Lite
--- @version 0.4
+-- @version 2.0-dev
 -- SkyNav Lite: GPS-Triangle-Training fuer Ethos mit nur einem GPS-Sensor. Gleicher Umfang wie
 -- SkyNav Lite fuer Jeti (mm-suite jeti-apps/skynav-lite): Dreieck mit Position und kurzer Spur,
 -- Piep bei Start, Wende und Runde, Strafe mit Einflughoehe/-speed, Auswertung der Runden, IGC.
@@ -20,12 +20,221 @@
 --   Konfiguration. Ohne Scharf-Schalter beginnt der Flug beim ersten Ueberfliegen der Startlinie.
 -- Koordinaten wie im SkyNavigator: GPS-Position in Grad (Breite/Laenge erst als Fix, wenn beide neu sind),
 -- Aufgaben mit lat/lon in Grad und lat6/lon6 als ganze Millionstel (wie feld.lua des Systemtools).
+-- 2.0-dev (Zweig v2): gemeinsame Bausteine wie SkyNavigator 2.0 (nur das aktive Widget rechnet, Hoehe
+-- absolut/relativ, IGC-Datum/UTC aus der GPS-Zeit).
 -- Varioton: SkyNav Lite macht keinen eigenen, der Varioton kommt von Ethos (Sonderfunktion Vario abspielen).
 -- Damit er nicht stockt, haelt das Widget die Last klein (Bild 1x pro s, wenige lcd-Aufrufe) und piept nur
 -- bei Start, Wende und Runde kurz.
 -- Liest nur Telemetrie und Schalter, steuert nichts am Modell.
 
-local VERSION = "0.4"
+local VERSION = "2.0-dev"
+-- Gemeinsame Bausteine der 2.0-Widgets (wie SkyNavigator 2.0-dev, Zweig v2): nur das aktive Widget rechnet,
+-- Hoehe absolut/relativ (GAlt), IGC-Datum und GPS-Zeit
+local MM = (function()
+-- >>> BEGIN shared/active.lua
+-- Shared Module: active.lua
+-- Verbindlicher Sender-Grundsatz: „Nur das aktive Widget rechnet“
+-- Verhindert CPU-Last und Varioton-Stottern durch inaktive Widgets auf anderen Ethos-Screens.
+local MM_ACTIVE = {}
+
+function MM_ACTIVE.isVisible()
+  if not (lcd and lcd.isVisible) then return true end
+  local ok, v = pcall(lcd.isVisible)
+  return not ok or v ~= false
+end
+
+-- Entscheidet, ob ein Widget in diesem wakeup voll rechnen darf.
+-- allowBackground: true nur fuer eng begrenzte Minimal-Pfade (z. B. laufender IGC-Mitschnitt / Dateispeicherung).
+function MM_ACTIVE.shouldCompute(allowBackground)
+  if MM_ACTIVE.isVisible() then return true end
+  return allowBackground == true
+end
+-- <<< END shared/active.lua
+-- >>> BEGIN shared/igctime.lua
+-- Shared Module: igctime.lua
+-- Prio-1-Bugfix: Falsches IGC-Datum beheben.
+-- Parst vollstaendige Datums-/Zeit-Strings (YYYY-MM-DD HH:MM:SS, DD.MM.YYYY HH:MM:SS)
+-- aus Ethos GPS-Zeit (stringValue) rein mathematisch nach UTC-Epoch (ohne os.time()-Tücken),
+-- und verhindert ungültige 1970-Daten im IGC-Header (HFDTEDATE).
+local MM_IGCTIME = {}
+
+MM_IGCTIME.MIN_VALID_UTC = 1577836800 -- 2020-01-01T00:00:00Z
+
+-- Howard Hinnant civil-to-days: exakte UTC-Sekunden ab 1970-01-01 fuer beliebige Kalenderdaten
+function MM_IGCTIME.utcFromParts(y, mo, d, h, mi, se)
+  y, mo, d = tonumber(y), tonumber(mo), tonumber(d)
+  h, mi, se = tonumber(h) or 0, tonumber(mi) or 0, tonumber(se) or 0
+  if not (y and mo and d) then return nil end
+  if y < 100 then y = 2000 + y end
+  if y < 2000 or y > 2099 or mo < 1 or mo > 12 or d < 1 or d > 31 then return nil end
+  if h < 0 or h > 23 or mi < 0 or mi > 59 or se < 0 or se > 60 then return nil end
+  local yr = y - (mo <= 2 and 1 or 0)
+  local era = math.floor(yr / 400)
+  local yoe = yr - era * 400
+  local mp = mo + (mo > 2 and -3 or 9)
+  local doy = math.floor((153 * mp + 2) / 5) + d - 1
+  local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+  local days = era * 146097 + doe - 719468
+  return days * 86400 + h * 3600 + mi * 60 + se
+end
+
+-- Howard Hinnant days-to-civil: exaktes (y, mo, d) aus UTC-Sekunden (unabhaengig von os.date)
+function MM_IGCTIME.ymdFromUtc(utc)
+  local z = math.floor(math.floor(utc) / 86400) + 719468
+  local era = math.floor((z >= 0 and z or (z - 146096)) / 146097)
+  local doe = z - era * 146097
+  local yoe = math.floor((doe - math.floor(doe / 1460) + math.floor(doe / 36524) - math.floor(doe / 146096)) / 365)
+  local y = yoe + era * 400
+  local doy = doe - (365 * yoe + math.floor(yoe / 4) - math.floor(yoe / 100))
+  local mp = math.floor((5 * doy + 2) / 153)
+  local d = doy - math.floor((153 * mp + 2) / 5) + 1
+  local mo = mp + (mp < 10 and 3 or -9)
+  y = y + (mo <= 2 and 1 or 0)
+  return y, mo, d
+end
+
+-- Parst einen GPS-Zeit-String (z. B. "2026-11-24 16:35:04" oder "24.11.2026 16:35:04" oder "16:35:04").
+-- Liefert (value, isFullUtc): bei vollstaendigem Datum isFullUtc=true, sonst Sekunden des Tages.
+function MM_IGCTIME.parseString(s)
+  if type(s) ~= "string" then return nil, false end
+  -- ISO: YYYY-MM-DD[ T]HH:MM[:SS] oder YYYY/MM/DD
+  local y, mo, d, h, mi, se = s:match("(%d%d%d%d)[%-/](%d%d?)[%-/](%d%d?)[%sT]+(%d%d?):(%d%d?):?(%d*)")
+  if y then
+    local utc = MM_IGCTIME.utcFromParts(y, mo, d, h, mi, se ~= "" and se or 0)
+    if utc then return utc, true end
+  end
+  -- Deutsch/EU: DD.MM.YYYY HH:MM[:SS]
+  d, mo, y, h, mi, se = s:match("(%d%d?)%.(%d%d?)%.(%d%d%d%d)[%s]+(%d%d?):(%d%d?):?(%d*)")
+  if y then
+    local utc = MM_IGCTIME.utcFromParts(y, mo, d, h, mi, se ~= "" and se or 0)
+    if utc then return utc, true end
+  end
+  -- Nur Uhrzeit: HH:MM[:SS]
+  h, mi, se = s:match("(%d%d?):(%d%d?):?(%d*)")
+  if h then
+    return tonumber(h) * 3600 + tonumber(mi) * 60 + (tonumber(se) or 0), false
+  end
+  return nil, false
+end
+
+-- Liest Ethos GPS-Zeit-Quelle: probiert ZUERST stringValue (damit volles Datum wie "2026-11-24 16:35:04"
+-- nicht durch numerische Tagessekunden verloren geht!), sonst numerisches value().
+function MM_IGCTIME.readSource(src, gpsSrc)
+  if src then
+    if src.stringValue then
+      local ok, s = pcall(src.stringValue, src)
+      if ok and type(s) == "string" then
+        local v, full = MM_IGCTIME.parseString(s)
+        if v then return v, full end
+      end
+    end
+    if src.value then
+      local ok, v = pcall(src.value, src)
+      if ok and type(v) == "number" and v > 0 then
+        if v >= MM_IGCTIME.MIN_VALID_UTC then return v, true end
+        if v < 86400 then return v, false end
+      end
+    end
+  end
+  if gpsSrc and gpsSrc.value then
+    for _, name in ipairs({"OPTION_DATE_TIME", "OPTION_TIME", "OPTION_GPS_TIME"}) do
+      local opt = rawget(_G, name)
+      if opt then
+        local ok, r = pcall(gpsSrc.value, gpsSrc, {options = opt})
+        if ok and type(r) == "number" and r > 0 then
+          return r, r >= MM_IGCTIME.MIN_VALID_UTC
+        end
+      end
+    end
+  end
+  return nil, false
+end
+
+-- Formatiert das IGC-Datum HFDTEDATE:DDMMYY,NR
+function MM_IGCTIME.igcDateHeader(utc, flightNr)
+  local y, mo, d = MM_IGCTIME.ymdFromUtc(utc)
+  return string.format("HFDTEDATE:%02d%02d%02d,%02d", d, mo, y % 100, flightNr or 1)
+end
+-- <<< END shared/igctime.lua
+-- >>> BEGIN shared/altitude.lua
+-- Shared Module: altitude.lua
+-- Prio-1-Bugfix: Falsche Hoehe bei genullter/relativer GAlt (z. B. SM GPS-Logger 3 / Ethos Reset).
+-- Erkennt automatisch, ob GAlt absolut (MSL) oder relativ (AGL, z. B. -46..+420 m bei Platzhoehe 410 m) ist,
+-- liefert verlaessliche AGL- und MSL-Hoehen und formatiert IGC-B-Record-Hoehen streng normkonform (5 Zeichen).
+local MM_ALT = {}
+
+-- Entscheidet fuer einen Fix die konsistente (agl, msl, pmsl) in Metern.
+-- state: pro Widget gespeichert (haelt gAlt0 / gAltIsRel fuer den aktuellen Flug)
+-- altMode: 1 = Auto/GPS, 2 = Baro AGL (Flughoehe), 3 = GPS strikt MSL
+function MM_ALT.resolve(state, gAlt, relAlt, taskElev, altMode, gsMs)
+  local elev = tonumber(taskElev) or 0
+  local mode = altMode or 1
+
+  -- Boden-Referenz beim Start erfassen (solange Modell noch am Boden: gs < 3 m/s)
+  if state and gAlt ~= nil and state.gAlt0 == nil then
+    if (gsMs or 0) < 3.0 then
+      state.gAlt0 = gAlt
+      -- 1) Platzhoehe bekannt (> 80 m) und GAlt am Boden liegt weit darunter -> GAlt ist relativ/genullt!
+      -- 2) Keine Platzhoehe (elev == 0), aber GAlt am Boden ist deutlich negativ (z. B. -46 m) -> GAlt hat Offset!
+      if (elev > 80 and math.abs(gAlt - elev) > 100 and math.abs(gAlt) < 120)
+         or (elev == 0 and gAlt < -15 and (relAlt == nil or math.abs(relAlt) < 25)) then
+        state.gAltIsRel = true
+      else
+        state.gAltIsRel = false
+      end
+    end
+  end
+
+  local isRel = state and state.gAltIsRel == true
+  local gAlt0 = (state and state.gAlt0) or 0
+  local agl, msl, pmsl
+
+  if mode == 2 and relAlt ~= nil then
+    agl = relAlt
+    msl = elev + agl
+    pmsl = elev + relAlt
+  elseif mode == 3 and gAlt ~= nil then
+    msl = gAlt
+    agl = gAlt - elev
+    pmsl = relAlt ~= nil and (elev + relAlt) or msl
+  else
+    -- Modus 1 (Auto): schuetzt vor -410 m Fehler, wenn GAlt relativ/genullt ist
+    if isRel then
+      if relAlt ~= nil then
+        agl = relAlt
+      elseif gAlt ~= nil then
+        agl = gAlt - gAlt0
+      else
+        agl = 0
+      end
+      msl = elev + agl
+      pmsl = relAlt ~= nil and (elev + relAlt) or msl
+    elseif gAlt ~= nil then
+      msl = gAlt
+      agl = gAlt - elev
+      pmsl = relAlt ~= nil and (elev + relAlt) or msl
+    else
+      agl = relAlt or 0
+      msl = elev + agl
+      pmsl = msl
+    end
+  end
+
+  return agl, msl, pmsl, isRel
+end
+
+-- Formatiert eine Hoehe normkonform als genau 5 Zeichen fuer IGC B-Records (z. B. "00420" oder "-0012").
+function MM_ALT.formatIgcAlt(meters)
+  local a = math.floor((tonumber(meters) or 0) + 0.5)
+  if a < -9999 then a = -9999 elseif a > 99999 then a = 99999 end
+  if a < 0 then
+    return string.format("-%04d", -a)
+  end
+  return string.format("%05d", a)
+end
+-- <<< END shared/altitude.lua
+  return {active = MM_ACTIVE, igctime = MM_IGCTIME, alt = MM_ALT}
+end)()
 local STORE_VER = 2
 local KMH = 3.6
 local M_PER_DEG = 111320
@@ -125,6 +334,7 @@ local ROLE = {
   gps = {ids = {0x0800}, names = {"GPS"}},
   alt = {ids = {0x0820}, names = {"GAlt", "GPS-Höhe", "GPS Alt", "GPS Altitude"}},
   spd = {ids = {0x0830}, names = {"GPS-Geschw.", "GSpd", "GPS Speed"}},
+  tim = {ids = {0x0850}, names = {"GPS-Zeit", "GPS Clock", "GPS Time"}},
 }
 
 local function getSrc(spec)
@@ -279,6 +489,8 @@ local function loadTasks(w)
     end
   end
   w.appFound = app ~= nil
+  w.appOff = app and tonumber(app.utcOffsetMin) or nil
+  if w.appOff then w.utcOff = w.appOff end
   if app and type(app.tasks) == "table" then
     for _, t in ipairs(app.tasks) do if type(t) == "table" then w.tasks[#w.tasks + 1] = t end end
   end
@@ -295,6 +507,7 @@ local function newFlight(w)
   w.F = {state = "BEREIT", laps = {}, next = 0, pen = 0, trail = {}, tn = 0, lastTrail = -1, dist = 0,
     u = nil, v = nil, pu = nil, pv = nil, hdg = 0, tStart = nil, lapStart = nil, startTime = nil, entry = nil}
   w.evalScroll = nil                                   -- nil = ans Ende (neueste Runden sichtbar)
+  w.armedBy = false
   w.dirty = true
 end
 
@@ -317,15 +530,20 @@ local function penalty(T, h, v)
 end
 
 -- Bezugshoehe: auf dem Platz gemessene Bodenhoehe, sonst Platzhoehe der Aufgabe (GPS ue. M.) oder 0 (relativ)
-local function agl(w, alt)
-  if not alt then return nil end
+-- Hoehe ueber Platz und ue. M.: Platz-Aufgabe = GPS minus auf dem Platz gemessene Bodenhoehe (gleicher Sensor);
+-- sonst wie SkyNavigator 2.0 (shared/altitude.lua): Auto erkennt relative GAlt (SM-Logger), 2 = GPS ue. M.;
+-- 3 = GAlt relativ ab Einschalten (Lite-Wahl, Hoehe = GAlt)
+local function heights(w, alt)
+  if not alt then return nil, nil end
   local T = w.task
-  if T and T.gnd then return alt - T.gnd end
+  local elev = T and T.elev or 0
+  if T and T.gnd then local h = alt - T.gnd; return h, elev + h end
   local mode = w.altMode or 1
-  if mode == 1 then mode = (w.alt0 and math.abs(w.alt0) < 60 and T and T.elev > 150) and 3 or 2 end
-  if mode == 2 and T then return alt - T.elev end
-  return alt
+  if mode == 3 then return alt, elev + alt end
+  local a, m = MM.alt.resolve(w.altSt, alt, nil, elev, mode == 2 and 3 or 1, (w.spd or 0) / KMH)
+  return a, m
 end
+local function agl(w, alt) local a = heights(w, alt); return a end
 
 local function beep(kind)
   if kind == "start" then tone(1000, 400)
@@ -345,23 +563,51 @@ local function igcDM(x, w, pos, neg)
   return string.format("%0" .. w .. "d%05d%s", d, m, h)
 end
 
-local function dateNow()
-  if os and os.date and os.time then
-    local okT, e = pcall(os.time)                         -- ohne gueltige Senderuhr wirft os.time einen Fehler
-    if okT and type(e) == "number" then
-      local ok, t = pcall(os.date, "*t", e)
-      if ok and type(t) == "table" and t.year then return t end
-    end
-  end
-  local s = math.floor(os.clock())
-  return {year = 2000, month = 1, day = 1, hour = s // 3600 % 24, min = s // 60 % 60, sec = s % 60}
+-- Zeit wie im SkyNavigator 2.0: UTC aus der GPS-Zeit (shared/igctime.lua), gemerkt als Versatz zur Senderuhr;
+-- ohne GPS-Zeit Senderuhr minus Versatz (aus aufgaben.lua der App, sonst aus der letzten GPS-Zeit, sonst 0).
+local radioBase
+local function radioTime()
+  local ok, t = pcall(os.time)                            -- ohne gueltige Senderuhr wirft os.time einen Fehler
+  if ok and type(t) == "number" then radioBase = t - os.clock(); return t end
+  return math.floor((radioBase or 0) + os.clock())
 end
 
+local function updateClock(w, now)
+  local v, full = MM.igctime.readSource(validSource(w.src.tim), validSource(w.src.gps))
+  if not v or v <= 0 then return end
+  local radio = radioTime()
+  local guess = radio - (w.utcOff or 0) * 60
+  local utc
+  if full or v >= MM.igctime.MIN_VALID_UTC then
+    utc = v
+    if not w.appOff then w.utcOff = math.floor((radio - utc) / 900 + 0.5) * 15 end   -- Zeitzone der Senderuhr
+  elseif v < 86400 then
+    utc = guess - guess % 86400 + v
+    if utc - guess > 43200 then utc = utc - 86400 elseif guess - utc > 43200 then utc = utc + 86400 end
+  else return end
+  w.gpsDelta, w.gpsClockT = utc - radio, now
+end
+
+local function utcNow(w)
+  local t = radioTime()
+  if w.gpsDelta and w.gpsClockT and os.clock() - w.gpsClockT < 120 then return t + w.gpsDelta end
+  return t - (w.utcOff or 0) * 60
+end
+
+local function parts(e)
+  local y, mo, d = MM.igctime.ymdFromUtc(e)
+  local s = math.floor(e) % 86400
+  return {year = y, month = mo, day = d, hour = s // 3600, min = s // 60 % 60, sec = s % 60}
+end
+-- Ortszeit (Anzeige, Namen) und UTC (IGC)
+local function dateNow() return parts(radioTime()) end   -- Senderuhr = Ortszeit (Ethos: os.time liefert Ortszeit)
+local function utcParts(w) return parts(utcNow(w)) end
+
 local function igcOpen(w)
-  local T, t = w.task, dateNow()
+  local T, t = w.task, utcParts(w)
   local base = string.format("%04d-%02d-%02d-XSN-LITE-", t.year, t.month, t.day)
   if os and os.mkdir then pcall(os.mkdir, "/scripts/skynavlite/fluege") end
-  local head = string.format("AXSNSKYNAVLITE%s\r\nHFDTE%02d%02d%02d\r\nHFGTYGLIDERTYPE:%s\r\nHFRFWFIRMWAREVERSION:ETHOS-LITE-%s\r\nLTSK%s,%.6f,%.6f,%d,%.1f,%d\r\n",
+  local head = string.format("AXSNSKYNAVLITE%s\r\nHFDTEDATE:%02d%02d%02d,01\r\nHFGTYGLIDERTYPE:%s\r\nHFRFWFIRMWAREVERSION:ETHOS-LITE-%s\r\nLTSK%s,%.6f,%.6f,%d,%.1f,%d\r\n",
     VERSION, t.day, t.month, t.year % 100, modelName(), VERSION, T.name, T.lat, T.lon, math.floor(T.elev), T.dir, math.floor(T.dist))
   for _, dir in ipairs(IGC_DIRS) do
     for n = 1, 99 do
@@ -389,11 +635,11 @@ end
 local function igcB(w, la, lo, alt)
   local L = w.igc
   if not L then return end
-  local t = dateNow()
-  local h = agl(w, alt)
-  local a = math.floor((h or 0) + (w.task.elev or 0) + 0.5)          -- Hoehe ue. M. = ueber Platz + Platzhoehe
-  L.buf[#L.buf + 1] = string.format("B%02d%02d%02d%s%sA%05d%05d\r\n", t.hour, t.min, t.sec,
-    igcDM(la, 2, "N", "S"), igcDM(lo, 3, "E", "W"), math.max(a, 0), math.max(a, 0))
+  local t = utcParts(w)
+  local _, msl = heights(w, alt)
+  local a = MM.alt.formatIgcAlt(msl or (w.task.elev or 0))
+  L.buf[#L.buf + 1] = string.format("B%02d%02d%02d%s%sA%s%s\r\n", t.hour, t.min, t.sec,
+    igcDM(la, 2, "N", "S"), igcDM(lo, 3, "E", "W"), a, a)
 end
 
 ----------------------------------------------------------------- Wertung pro GPS-Punkt
@@ -461,7 +707,7 @@ end
 ----------------------------------------------------------------- Widget
 local function create()
   local w = {man = {}, src = {}, found = {}, altMode = 1, page = 1, pCls = 2, pDir = 0, pLat6 = 0, pLon6 = 0,
-    pName = "", msg = "", lastInv = 0, findT = -100}
+    pName = "", msg = "", lastInv = 0, findT = -100, clockT = -100, altSt = {}}
   loadTasks(w)
   newFlight(w)
   return w
@@ -470,7 +716,7 @@ end
 local function wakeup(w)
   local now = os.clock()
   -- Sensoren: fehlt einer, alle 5 s neu suchen
-  if now - w.findT > 5 and not (w.src.gps and w.src.alt and w.src.spd) then w.findT = now; resolve(w, true) end
+  if now - w.findT > 5 and w.F.state ~= "FLUG" and MM.active.isVisible() and not (w.src.gps and w.src.alt and w.src.spd) then w.findT = now; resolve(w, true) end
   -- Scharf-Schalter: Umschalten auf an = neuer Flug
   if validSource(w.armSw) then
     local on = (readNumber(w.armSw) or 0) > 0
@@ -478,16 +724,22 @@ local function wakeup(w)
       local F = w.F
       if F.state == "FLUG" and #F.laps > 0 then
         -- laufender Flug mit Runden: zwei Umschaltungen innert 3 s (ein-aus oder aus-ein)
-        if w.armT and now - w.armT < 3 then w.armT = nil; igcClose(w); newFlight(w); w.note = "Neuer Flug: bereit"
+        if w.armT and now - w.armT < 3 then w.armT = nil; igcClose(w); newFlight(w); w.armedBy = true; w.note = "Neuer Flug: bereit"
         else w.armT = now; w.note = "Nochmal umschalten = neuer Flug" end
         w.noteT = now
       elseif on then
-        igcClose(w); newFlight(w); w.note, w.noteT = "Neuer Flug: bereit", now
+        igcClose(w); newFlight(w); w.armedBy = true; w.note, w.noteT = "Neuer Flug: bereit", now
       end
     end
     w.armPrev = on
   end
   if w.note and now - (w.noteT or 0) > 3 then w.note = nil; w.dirty = true end
+  -- Grundsatz der 2.0-Widgets: nur das sichtbare Widget rechnet; im Hintergrund nur ein laufender Flug
+  -- (Wertung, Pieps, IGC) oder ein mit dem Scharf-Schalter bereit gemachter
+  local F0 = w.F
+  if not MM.active.shouldCompute(F0.state == "FLUG" or w.igc ~= nil or w.armedBy == true) then return end
+  if now - w.clockT > 5 then w.clockT = now; updateClock(w, now) end
+
   -- Blaettern in der Auswertung (optional): Poti/Schieber ganz links = erste Runde, ganz rechts = neueste
   if validSource(w.scrollSrc) then
     local v = readNumber(w.scrollSrc)
@@ -497,13 +749,13 @@ local function wakeup(w)
       if s ~= w.evalScroll then w.evalScroll = s; w.dirty = true end
     end
   end
-  -- Seiten-Schalter: an = Auswertung (Tippen ins Widget schaltet ebenfalls um)
+  -- Seiten-Schalter: an = Auswertung
   if validSource(w.pageSw) then
     local on = (readNumber(w.pageSw) or 0) > 0
     if on ~= w.pagePrev then w.page = on and 2 or 1; w.pagePrev = on; w.evalScroll = nil; w.dirty = true end
   end
   local alt = readNumber(w.src.alt)
-  if alt and not w.alt0 then w.alt0 = alt end
+  if alt and not w.altSt.gAlt0 then heights(w, alt) end   -- Bodenhoehe am Boden erfassen (shared/altitude.lua)
   w.alt = alt
   local s = speedKmh(w.src.spd)
   w.spdSens = s ~= nil
