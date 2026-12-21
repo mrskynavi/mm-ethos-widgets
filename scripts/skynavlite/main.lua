@@ -1,5 +1,5 @@
 -- @widget  SkyNav Lite
--- @version 0.2
+-- @version 0.3
 -- SkyNav Lite: GPS-Triangle-Training fuer Ethos mit nur einem GPS-Sensor. Gleicher Umfang wie
 -- SkyNav Lite fuer Jeti (mm-suite jeti-apps/skynav-lite): Dreieck mit Position und kurzer Spur,
 -- Piep bei Start, Wende und Runde, Strafe mit Einflughoehe/-speed, Auswertung der Runden, IGC.
@@ -22,7 +22,7 @@
 -- Aufgaben mit lat/lon in Grad und lat6/lon6 als ganze Millionstel (wie feld.lua des Systemtools).
 -- Liest nur Telemetrie und Schalter, steuert nichts am Modell.
 
-local VERSION = "0.2"
+local VERSION = "0.3"
 local STORE_VER = 2
 local KMH = 3.6
 local M_PER_DEG = 111320
@@ -549,11 +549,11 @@ end
 
 local function drawMap(w, mw, H)
   local T, F = w.task, w.F
-  local MX, MY = mw / 2, H * 0.68
-  local sc = math.min(mw * 0.35, H * 0.40) / T.dist
+  local MX, MY = mw / 2, H * 0.71
+  local sc = math.min(mw * 0.38, H * 0.50) / T.dist
   local function P(u, v) return MX + u * sc, MY - v * sc end
   col(C.map); lcd.drawFilledRectangle(0, 0, mw, H)
-  local r = math.max(12, fl(mw * 0.11))
+  local r = math.max(12, fl(T.dist * sc * 0.28))
   local fly = F.state == "FLUG"
   -- Sektoren: der naechste gruen gefuellt
   for k = 1, 3 do
@@ -661,7 +661,8 @@ end
 local function drawFlight(w, W, H)
   local T, F = w.task, w.F
   local now = os.clock()
-  local mw = math.floor(math.min(W * 0.5, H * 1.15))
+  -- Karte so breit wie moeglich (Christoph 21.12.), Werte-Spalte mindestens 170 px
+  local mw = math.floor(math.max(W * 0.5, math.min(W * 0.64, W - 170)))
   drawMap(w, mw, H)
   local fXS = FONT_XS or FONT_S
   local fHuge, fBig, fMid = fonts(H)
@@ -677,7 +678,7 @@ local function drawFlight(w, W, H)
   local rh = math.floor((H - r1) * 0.42)
   -- Werte so gross, wie die Zelle erlaubt (Beschriftung + Wert)
   local fVal = fBig
-  if th(fXS) + th(fHuge) + 4 <= rh and (W - x0) / 2 > 150 then fVal = fHuge end
+  if th(fXS) + th(fHuge) + 4 <= rh and (W - x0) / 2 > 125 then fVal = fHuge end
   -- Restzeit
   local work = T.work * 60
   local rest = F.tStart and (work - (now - F.tStart)) or work
@@ -698,10 +699,11 @@ local function drawFlight(w, W, H)
   col(C.grid)
   lcd.drawLine(x0 - 4, r1, W, r1); lcd.drawLine(x0 - 4, r1 + rh, W, r1 + rh); lcd.drawLine(fl(x0 + cw - 4), r1 + 2, fl(x0 + cw - 4), fy - 2)
   local h = agl(w, w.alt)
-  cell(x0, r1 + 2, "HÖHE GPS m", h and string.format("%d", fl(h)) or "--", nil, fVal)
-  cell(x0 + cw, r1 + 2, w.spdSens and "SPEED km/h" or "SPEED km/h (Pos.)", w.spd and string.format("%d", fl(w.spd)) or "--", nil, fVal)
+  local short = cw < 125                                    -- schmale Spalte: kurze Beschriftungen
+  cell(x0, r1 + 2, short and "HÖHE m" or "HÖHE GPS m", h and string.format("%d", fl(h)) or "--", nil, fVal)
+  cell(x0 + cw, r1 + 2, short and "SPEED" or (w.spdSens and "SPEED km/h" or "SPEED km/h (Pos.)"), w.spd and string.format("%d", fl(w.spd)) or "--", nil, fVal)
   local lt = (F.lapStart and F.state == "FLUG") and mmss(now - F.lapStart) or "--"
-  cell(x0, r1 + rh + 2, "RUNDE LÄUFT", lt, nil, fVal)
+  cell(x0, r1 + rh + 2, short and "RUNDE" or "RUNDE LÄUFT", lt, nil, fVal)
   cell(x0 + cw, r1 + rh + 2, "STRAFE", tostring(F.pen), F.pen == 0 and C.green or C.red, fVal)
   -- Einflug (Hoehe/Speed beim Start) rechts im Feld Strafe, rot ueber dem Limit
   if F.entry then
