@@ -1,0 +1,928 @@
+-- @widget  SkyNav Lite
+-- @version 0.1
+-- SkyNav Lite: GPS-Triangle-Training fuer Ethos mit nur einem GPS-Sensor. Gleicher Umfang wie
+-- SkyNav Lite fuer Jeti (mm-suite jeti-apps/skynav-lite): Dreieck mit Position und kurzer Spur,
+-- Piep bei Start, Wende und Runde, Strafe mit Einflughoehe/-speed, Auswertung der Runden, IGC.
+-- Der Einstieg fuer Piloten, die noch nicht mit dem grossen SkyNavigator fliegen.
+--
+-- Ohne PC nutzbar: In der Konfiguration legt man die Aufgabe auf dem Platz an (Klasse, Startpunkt =
+-- Position des Modells oder von Hand, Richtung zu TP1 von Hand oder als Peilung zum Modell).
+-- Gibt es scripts/skynav/aufgaben.lua (MM Flight Analyzer, Tab SkyNavigator), stehen diese Aufgaben
+-- ebenfalls zur Wahl. Eigene Aufgaben und die aktive Aufgabe: scripts/skynavlite/aufgaben.lua.
+-- Fluege als IGC nach scripts/skynav/fluege/ (holt die App ab), ohne diesen Ordner nach scripts/skynavlite/.
+--
+-- Sensoren: GPS, GPS-Hoehe und GPS-Geschwindigkeit, automatisch gesucht (S.Port-AppID, sonst Name),
+-- einzeln von Hand waehlbar. Ohne Geschwindigkeits-Sensor rechnet das Widget sie aus den Positionen.
+-- Seiten: FLUG und AUSWERTUNG. Umschalten mit dem Seiten-Schalter (an = Auswertung) oder Tippen ins Widget.
+-- Neuer Flug: Scharf-Schalter (Umschalten auf an), Knopf in der Konfiguration oder auf der Auswertung
+-- zweimal auf NEUER FLUG tippen. Ohne Scharf-Schalter beginnt der Flug beim ersten Ueberfliegen der Startlinie.
+-- Liest nur Telemetrie und Schalter, steuert nichts am Modell.
+
+local VERSION = "0.1"
+local STORE_VER = 1
+local KMH = 3.6
+local M_PER_DEG = 111320
+local SECT = {{-67.5, 22.5}, {45, 135}, {157.5, 247.5}}   -- Sektoren im Aufgaben-System (u Richtung TP1, v Richtung TP2)
+local SECT_R = 1500
+local CLS = { -- Werte laut Reglement (Light V2.2, Sport V1.9, Scale V11.0)
+  {name = "Light", dist = 200, work = 20, maxH = 250, maxV = 70},
+  {name = "Sport", dist = 350, work = 30, maxH = 400, maxV = 120},
+  {name = "Scale", dist = 500, work = 30, maxH = 500, maxV = 120}}
+local APP_PATHS = {"/scripts/skynav/aufgaben.lua", "scripts/skynav/aufgaben.lua"}
+local OWN_PATHS = {"/scripts/skynavlite/aufgaben.lua", "scripts/skynavlite/aufgaben.lua", "aufgaben.lua"}
+local IGC_DIRS = {"/scripts/skynav/fluege/", "/scripts/skynavlite/fluege/", "/scripts/skynavlite/", ""}
+local TRAIL_N = 30
+
+----------------------------------------------------------------- Hilfen
+local function validSource(s)
+  if s and type(s) ~= "boolean" then return s end
+  return nil
+end
+
+local function call(s, m)
+  local okF, f = pcall(function() return s[m] end)
+  if not (okF and type(f) == "function") then return nil end
+  local ok, v = pcall(f, s)
+  if ok then return v end
+  return nil
+end
+
+local function isSet(s)
+  if not validSource(s) then return false end
+  local none = rawget(_G, "CATEGORY_NONE")
+  if none ~= nil and call(s, "category") == none then return false end
+  local n = call(s, "name")
+  return n ~= "" and n ~= "---"
+end
+
+local function readNumber(s)
+  if not validSource(s) then return nil end
+  local ok, v = pcall(s.value, s)
+  if ok and type(v) == "number" then return v end
+  return nil
+end
+
+local optLa, optLo
+local function readPosition(s)
+  if not validSource(s) then return nil end
+  local ok, v = pcall(s.value, s)
+  if ok and type(v) == "table" then
+    local la, lo = v.lat or v.latitude or v[1], v.lon or v.lng or v.longitude or v[2]
+    if type(la) == "number" and type(lo) == "number" then return la, lo end
+  end
+  if OPTION_LATITUDE and OPTION_LONGITUDE then
+    optLa = optLa or {options = OPTION_LATITUDE}
+    optLo = optLo or {options = OPTION_LONGITUDE}
+    local ok1, la = pcall(s.value, s, optLa)
+    local ok2, lo = pcall(s.value, s, optLo)
+    if ok1 and ok2 and type(la) == "number" and type(lo) == "number" then return la, lo end
+  end
+  return nil
+end
+
+local function speedKmh(s)
+  local v = readNumber(s)
+  if v == nil then return nil end
+  local u = call(s, "unit")
+  if u == "m/s" or (UNIT_METER_PER_SECOND and u == UNIT_METER_PER_SECOND) then return v * KMH end
+  if u == "kn" or (UNIT_KNOT and u == UNIT_KNOT) then return v * 1.852 end
+  if u == "mph" or (UNIT_MPH and u == UNIT_MPH) then return v * 1.609344 end
+  return v
+end
+
+local function modelName()
+  if model and model.name then
+    local ok, n = pcall(model.name)
+    if ok and type(n) == "string" then return n end
+  end
+  return ""
+end
+
+local function tone(f, ms, pause)
+  if system and system.playTone then pcall(system.playTone, f, ms, pause or 0) end
+end
+local function haptic(ms)
+  if system and system.playHaptic then
+    if not pcall(system.playHaptic, ms, 0) then pcall(system.playHaptic, "-") end
+  end
+end
+
+----------------------------------------------------------------- Sensoren suchen
+local ROLE = {
+  gps = {ids = {0x0800}, names = {"GPS"}},
+  alt = {ids = {0x0820}, names = {"GAlt", "GPS-Höhe", "GPS Alt", "GPS Altitude"}},
+  spd = {ids = {0x0830}, names = {"GPS-Geschw.", "GSpd", "GPS Speed"}},
+}
+
+local function getSrc(spec)
+  if not (system and system.getSource) then return nil end
+  local cat = rawget(_G, "CATEGORY_TELEMETRY_SENSOR") or rawget(_G, "CATEGORY_TELEMETRY")
+  local ok, s
+  if type(spec) == "number" then
+    if not cat then return nil end
+    ok, s = pcall(system.getSource, {category = cat, appId = spec})
+  else
+    if cat then ok, s = pcall(system.getSource, {category = cat, name = spec}) end
+    if not (ok and isSet(s)) then ok, s = pcall(system.getSource, spec) end
+  end
+  if ok and isSet(s) then return s end
+  return nil
+end
+
+local function findRole(k)
+  local R = ROLE[k]
+  for _, id in ipairs(R.ids) do
+    for j = 0, 15 do
+      local s = getSrc(id + j)
+      if s then return s end
+    end
+  end
+  for _, n in ipairs(R.names) do
+    local s = getSrc(n)
+    if s then return s end
+  end
+  return nil
+end
+
+-- wirksame Quellen: von Hand gewaehlt geht vor, sonst automatisch gefunden
+local function resolve(w, force)
+  for k, _ in pairs(ROLE) do
+    if isSet(w.man[k]) then w.src[k] = w.man[k]
+    elseif force or not w.found[k] then
+      w.found[k] = findRole(k)
+      w.src[k] = w.found[k]
+    else
+      w.src[k] = w.found[k]
+    end
+  end
+end
+
+----------------------------------------------------------------- Dateien
+local function loadLua(paths)
+  for _, p in ipairs(paths) do
+    local chunk
+    if loadfile then
+      local ok, c = pcall(loadfile, p, "t", {})
+      if ok and type(c) == "function" then chunk = c end
+    end
+    if not chunk and io and io.open then
+      local okO, f = pcall(io.open, p, "r")
+      if okO and f then
+        local okR, t = pcall(f.read, f, "*a")
+        pcall(f.close, f)
+        if okR and type(t) == "string" then
+          local okL, c = pcall(load, t, "=" .. p, "t", {})
+          if okL and type(c) == "function" then chunk = c end
+        end
+      end
+    end
+    if chunk then
+      local ok, t = pcall(chunk)
+      if ok and type(t) == "table" then return t, p end
+    end
+  end
+  return nil
+end
+
+local function writeFile(p, mode, text)
+  if not (io and io.open) then return false end
+  local ok, f = pcall(io.open, p, mode)
+  if not (ok and f) then return false end
+  local okW = pcall(f.write, f, text)
+  pcall(f.close, f)
+  return okW
+end
+
+local function fileExists(p)
+  if not (io and io.open) then return false end
+  local ok, f = pcall(io.open, p, "r")
+  if ok and f then pcall(f.close, f); return true end
+  return false
+end
+
+local function ser(v)
+  local t = type(v)
+  if t == "number" then
+    if v == math.floor(v) and math.abs(v) < 1e12 then return string.format("%d", math.floor(v)) end
+    return string.format("%.7f", v)
+  end
+  if t == "string" then return string.format("%q", v) end
+  if t == "boolean" then return v and "true" or "false" end
+  if t == "table" then
+    local o = {}
+    for k, x in pairs(v) do o[#o + 1] = k .. "=" .. ser(x) end
+    table.sort(o)
+    return "{" .. table.concat(o, ", ") .. "}"
+  end
+  return "nil"
+end
+
+-- Eigene Aufgaben (auf dem Platz angelegt) und die aktive Aufgabe
+local function saveOwn(w)
+  local lines = {"-- SkyNav Lite: auf dem Platz angelegte Aufgaben (schreibt das Widget)", "return {", "  active = " .. ser(w.active or "") .. ",", "  tasks = {"}
+  for _, t in ipairs(w.own) do lines[#lines + 1] = "    " .. ser(t) .. "," end
+  lines[#lines + 1] = "  },"
+  lines[#lines + 1] = "}"
+  local text = table.concat(lines, "\n") .. "\n"
+  for _, p in ipairs(OWN_PATHS) do
+    if writeFile(p, "w", text) then return true end
+  end
+  return false
+end
+
+local function num(v, d)
+  v = tonumber(v)
+  if v == nil then return d end
+  return v
+end
+
+-- Aufgabe in Geometrie umrechnen: lokales System in m, u Richtung TP1, v Richtung TP2 (links davon)
+local function buildTask(t)
+  if type(t) ~= "table" then return nil end
+  local c = CLS[2]
+  for _, k in ipairs(CLS) do if k.name == t.cls then c = k end end
+  local T = {id = tostring(t.id or t.name or "?"), name = tostring(t.name or "Aufgabe"), cls = tostring(t.cls or c.name),
+    lat = num(t.lat), lon = num(t.lon), elev = num(t.elev, 0), gnd = num(t.gnd), dir = num(t.dir, 0) % 360,
+    dist = num(t.dist, c.dist), maxH = num(t.maxH, c.maxH), maxV = num(t.maxV, c.maxV), work = num(t.work, c.work),
+    platz = t.platz == true}
+  if not (T.lat and T.lon) or T.dist <= 0 then return nil end
+  local d = T.dist
+  T.lap = 2 * d + 2 * d * math.sqrt(2)
+  T.kx = M_PER_DEG * math.cos(math.rad(T.lat))
+  local a = math.rad(T.dir)
+  T.s, T.c = math.sin(a), math.cos(a)
+  T.tp = {{d, 0}, {0, d}, {-d, 0}}
+  return T
+end
+
+local function loadTasks(w)
+  local own = loadLua(OWN_PATHS)
+  local app = loadLua(APP_PATHS)
+  w.own = {}
+  w.tasks = {}
+  if own and type(own.tasks) == "table" then
+    for _, t in ipairs(own.tasks) do
+      if type(t) == "table" then w.own[#w.own + 1] = t; t.platz = true; w.tasks[#w.tasks + 1] = t end
+    end
+  end
+  w.appFound = app ~= nil
+  if app and type(app.tasks) == "table" then
+    for _, t in ipairs(app.tasks) do if type(t) == "table" then w.tasks[#w.tasks + 1] = t end end
+  end
+  w.active = (own and type(own.active) == "string" and own.active ~= "" and own.active) or (app and app.active) or nil
+  local sel
+  for _, t in ipairs(w.tasks) do if tostring(t.id) == tostring(w.active) then sel = t end end
+  sel = sel or w.tasks[1]
+  w.task = buildTask(sel)
+  if w.task then w.active = w.task.id end
+end
+
+----------------------------------------------------------------- Flug
+local function newFlight(w)
+  w.F = {state = "BEREIT", laps = {}, next = 0, pen = 0, trail = {}, tn = 0, lastTrail = -1, dist = 0,
+    u = nil, v = nil, pu = nil, pv = nil, hdg = 0, tStart = nil, lapStart = nil, startTime = nil, entry = nil}
+  w.evalScroll = nil                                   -- nil = ans Ende (neueste Runden sichtbar)
+  w.dirty = true
+end
+
+local function inSector(T, k, u, v)
+  local t = T.tp[k]
+  local du, dv = u - t[1], v - t[2]
+  if du * du + dv * dv > SECT_R * SECT_R then return false end
+  local a = math.deg(math.atan(dv, du))
+  local lo, hi = SECT[k][1], SECT[k][2]
+  if a < lo then a = a + 360 end
+  return a >= lo and a <= hi
+end
+
+local function penalty(T, h, v)
+  local p = 0
+  if T.maxH and h and h > T.maxH then p = 2 * (h - T.maxH) end
+  if T.maxV and v and v > T.maxV then p = p + 2 * (v - T.maxV) end
+  if p > 0 then p = 50 + p end
+  return math.floor(p + 0.5)
+end
+
+-- Bezugshoehe: auf dem Platz gemessene Bodenhoehe, sonst Platzhoehe der Aufgabe (GPS ue. M.) oder 0 (relativ)
+local function agl(w, alt)
+  if not alt then return nil end
+  local T = w.task
+  if T and T.gnd then return alt - T.gnd end
+  local mode = w.altMode or 1
+  if mode == 1 then mode = (w.alt0 and math.abs(w.alt0) < 60 and T and T.elev > 150) and 3 or 2 end
+  if mode == 2 and T then return alt - T.elev end
+  return alt
+end
+
+local function beep(kind)
+  if kind == "start" then tone(1000, 400)
+  elseif kind == "strafe" then tone(500, 150, 100); tone(500, 150, 100); tone(500, 150)
+  elseif kind == "tp" then tone(1800, 150); haptic(150)
+  elseif kind == "runde" then tone(1400, 120, 80); tone(1400, 120)
+  end
+end
+
+----------------------------------------------------------------- IGC
+local function igcDM(x, w, pos, neg)
+  local h = x < 0 and neg or pos
+  x = math.abs(x)
+  local d = math.floor(x)
+  local m = math.floor((x - d) * 60000 + 0.5)
+  if m >= 60000 then d, m = d + 1, m - 60000 end
+  return string.format("%0" .. w .. "d%05d%s", d, m, h)
+end
+
+local function dateNow()
+  if os and os.date then
+    local ok, t = pcall(os.date, "*t")
+    if ok and type(t) == "table" and t.year then return t end
+  end
+  local s = math.floor(os.clock())
+  return {year = 2000, month = 1, day = 1, hour = s // 3600 % 24, min = s // 60 % 60, sec = s % 60}
+end
+
+local function igcOpen(w)
+  local T, t = w.task, dateNow()
+  local base = string.format("%04d-%02d-%02d-XSN-LITE-", t.year, t.month, t.day)
+  if os and os.mkdir then pcall(os.mkdir, "/scripts/skynavlite/fluege") end
+  local head = string.format("AXSNSKYNAVLITE%s\r\nHFDTE%02d%02d%02d\r\nHFGTYGLIDERTYPE:%s\r\nHFRFWFIRMWAREVERSION:ETHOS-LITE-%s\r\nLTSK%s,%.6f,%.6f,%d,%.1f,%d\r\n",
+    VERSION, t.day, t.month, t.year % 100, modelName(), VERSION, T.name, T.lat, T.lon, math.floor(T.elev), T.dir, math.floor(T.dist))
+  for _, dir in ipairs(IGC_DIRS) do
+    for n = 1, 99 do
+      local p = string.format("%s%s%02d.IGC", dir, base, n)
+      if not fileExists(p) then
+        if writeFile(p, "w", head) then w.igc = {path = p, buf = {}, t = os.clock()}; return end
+        break                                            -- Ordner fehlt: naechster Ordner
+      end
+    end
+  end
+  w.igcErr = "IGC: kein Ordner beschreibbar"
+end
+
+local function igcFlush(w)
+  local L = w.igc
+  if not L or #L.buf == 0 then return end
+  if writeFile(L.path, "a", table.concat(L.buf)) then L.buf = {}; w.igcErr = nil else w.igcErr = "IGC: Schreiben fehlgeschlagen" end
+  L.t = os.clock()
+end
+
+local function igcClose(w)
+  if w.igc then igcFlush(w); w.igc = nil end
+end
+
+local function igcB(w, la, lo, alt)
+  local L = w.igc
+  if not L then return end
+  local t = dateNow()
+  local h = agl(w, alt)
+  local a = math.floor((h or 0) + (w.task.elev or 0) + 0.5)          -- Hoehe ue. M. = ueber Platz + Platzhoehe
+  L.buf[#L.buf + 1] = string.format("B%02d%02d%02d%s%sA%05d%05d\r\n", t.hour, t.min, t.sec,
+    igcDM(la, 2, "N", "S"), igcDM(lo, 3, "E", "W"), math.max(a, 0), math.max(a, 0))
+end
+
+----------------------------------------------------------------- Wertung pro GPS-Punkt
+local function step(w, now, la, lo)
+  local T, F = w.task, w.F
+  local dy = (la - T.lat) * M_PER_DEG
+  local dx = (lo - T.lon) * T.kx
+  local u = dx * T.s + dy * T.c
+  local v = -dx * T.c + dy * T.s
+  if F.u then
+    local du, dv = u - F.u, v - F.v
+    local m = math.sqrt(du * du + dv * dv)
+    if m > 1 then F.hdg = math.atan(dv, du) end
+    if F.state == "FLUG" then F.dist = F.dist + m end
+    -- ohne Speed-Sensor: Speed aus den Positionen (geglaettet)
+    if not w.spdSens and w.fixT and now > w.fixT then
+      local s = m / (now - w.fixT) * KMH
+      w.spd = w.spd and (w.spd * 0.6 + s * 0.4) or s
+    end
+  end
+  w.fixT = now
+  F.pu, F.pv, F.u, F.v = F.u, F.v, u, v
+
+  if now - F.lastTrail >= 1 or F.lastTrail < 0 then
+    F.lastTrail = now
+    F.tn = F.tn % TRAIL_N + 1
+    F.trail[F.tn] = {u, v}
+    if F.state == "FLUG" then igcB(w, la, lo, w.alt) end
+  end
+
+  if F.state == "ENDE" or not F.pu then return end
+  local crossed = F.pu < 0 and u >= 0 and v < T.dist * 0.5
+
+  if F.state == "BEREIT" and crossed then
+    local h = agl(w, w.alt)
+    F.state, F.tStart, F.lapStart = "FLUG", now, now
+    F.startTime = dateNow()
+    F.pen = penalty(T, h, w.spd)
+    F.entry = {h = h, v = w.spd}
+    F.next, F.dist = 1, 0
+    igcOpen(w)
+    igcB(w, la, lo, w.alt)
+    beep(F.pen > 0 and "strafe" or "start")
+    return
+  end
+  if F.state ~= "FLUG" then return end
+  if now - F.tStart > T.work * 60 then
+    F.state = "ENDE"; igcClose(w); return
+  end
+  if F.next <= 3 and inSector(T, F.next, u, v) then
+    F.next = F.next + 1
+    beep("tp")
+  end
+  if crossed and F.next == 4 then
+    local dt = now - F.lapStart
+    F.laps[#F.laps + 1] = {t = dt, idx = 100 * F.dist / T.lap, kmh = T.lap / dt * KMH}
+    F.lapStart, F.dist, F.next = now, 0, 1
+    beep("runde")
+  end
+end
+
+----------------------------------------------------------------- Widget
+local function create()
+  local w = {man = {}, src = {}, found = {}, altMode = 1, page = 1, pCls = 2, pDir = 0, pLat = 0, pLon = 0,
+    pName = "", msg = "", lastInv = 0, findT = -100}
+  loadTasks(w)
+  newFlight(w)
+  return w
+end
+
+local function wakeup(w)
+  local now = os.clock()
+  -- Sensoren: fehlt einer, alle 5 s neu suchen
+  if now - w.findT > 5 and not (w.src.gps and w.src.alt and w.src.spd) then w.findT = now; resolve(w, true) end
+  -- Scharf-Schalter: Umschalten auf an = neuer Flug
+  if validSource(w.armSw) then
+    local on = (readNumber(w.armSw) or 0) > 0
+    if on and w.armPrev == false then igcClose(w); newFlight(w) end
+    w.armPrev = on
+  end
+  -- Seiten-Schalter: an = Auswertung (Tippen ins Widget schaltet ebenfalls um)
+  if validSource(w.pageSw) then
+    local on = (readNumber(w.pageSw) or 0) > 0
+    if on ~= w.pagePrev then w.page = on and 2 or 1; w.pagePrev = on; w.evalScroll = nil; w.dirty = true end
+  end
+  local alt = readNumber(w.src.alt)
+  if alt and not w.alt0 then w.alt0 = alt end
+  w.alt = alt
+  local s = speedKmh(w.src.spd)
+  w.spdSens = s ~= nil
+  if s then w.spd = s end
+  local la, lo = readPosition(w.src.gps)
+  if la and lo and not (la == 0 and lo == 0) then
+    w.gpsT = now
+    if la ~= w.lastLa or lo ~= w.lastLo then
+      w.lastLa, w.lastLo = la, lo
+      if w.task then step(w, now, la, lo) end
+      w.dirty = true
+    end
+  end
+  -- Arbeitszeit um, auch ohne neuen GPS-Punkt (Modell gelandet, GPS steht)
+  local F = w.F
+  if F.state == "FLUG" and w.task and now - F.tStart > w.task.work * 60 then F.state = "ENDE"; igcClose(w); w.dirty = true end
+  if w.igc and now - w.igc.t > 10 then igcFlush(w) end
+  -- Bild: bei neuem Punkt hoechstens 5 pro s, sonst jede Sekunde (Restzeit)
+  if (w.dirty and now - w.lastInv > 0.2) or now - w.lastInv > 1 then
+    w.dirty, w.lastInv = false, now
+    lcd.invalidate()
+  end
+end
+
+----------------------------------------------------------------- Zeichnen
+local C = {}
+local function rgb(r, g, b) return lcd.RGB(r, g, b) end
+local function colors()
+  C.bg, C.map, C.grid = rgb(18, 22, 28), rgb(30, 36, 44), rgb(70, 78, 90)
+  C.dim, C.white, C.tri = rgb(150, 158, 168), rgb(255, 255, 255), rgb(175, 182, 190)
+  C.green, C.sect, C.red = rgb(40, 200, 90), rgb(30, 90, 50), rgb(235, 60, 50)
+  C.blue, C.yellow = rgb(60, 160, 255), rgb(235, 200, 0)
+end
+local function fl(v) return math.floor(v + 0.5) end
+local function col(c) lcd.color(c) end
+local function txt(x, y, s, f, c, align)
+  lcd.font(f)
+  if c then lcd.color(c) end
+  local fl2 = (align == "r" and RIGHT) or (align == "c" and CENTERED) or LEFT
+  lcd.drawText(fl(x), fl(y), s, fl2)
+end
+local function th(f) lcd.font(f); local _, h = lcd.getTextSize("0"); return h end
+local function mmss(s)
+  if s < 0 then s = 0 end
+  s = math.floor(s + 0.5)
+  return string.format("%d:%02d", s // 60, s % 60)
+end
+
+local function drawMap(w, mw, H)
+  local T, F = w.task, w.F
+  local MX, MY = mw / 2, H * 0.68
+  local sc = math.min(mw * 0.35, H * 0.40) / T.dist
+  local function P(u, v) return MX + u * sc, MY - v * sc end
+  col(C.map); lcd.drawFilledRectangle(0, 0, mw, H)
+  local r = math.max(12, fl(mw * 0.11))
+  local fly = F.state == "FLUG"
+  -- Sektoren: der naechste gruen gefuellt
+  for k = 1, 3 do
+    local x0, y0 = P(T.tp[k][1], T.tp[k][2])
+    local a1, a2 = math.rad(SECT[k][1]), math.rad(SECT[k][2])
+    if fly and F.next == k then
+      col(C.sect)
+      local px, py = x0 + r * math.cos(a1), y0 - r * math.sin(a1)
+      for i = 1, 6 do
+        local a = a1 + (a2 - a1) * i / 6
+        local qx, qy = x0 + r * math.cos(a), y0 - r * math.sin(a)
+        lcd.drawFilledTriangle(fl(x0), fl(y0), fl(px), fl(py), fl(qx), fl(qy))
+        px, py = qx, qy
+      end
+      col(C.green)
+    else
+      col(C.grid)
+    end
+    lcd.drawLine(fl(x0), fl(y0), fl(x0 + r * math.cos(a1)), fl(y0 - r * math.sin(a1)))
+    lcd.drawLine(fl(x0), fl(y0), fl(x0 + r * math.cos(a2)), fl(y0 - r * math.sin(a2)))
+  end
+  -- Startlinie (gestrichelt)
+  col(C.yellow)
+  local dotted = lcd.pen and DOTTED and pcall(lcd.pen, DOTTED)
+  if dotted then
+    lcd.drawLine(fl(MX), 2, fl(MX), H - 3)
+    pcall(lcd.pen, SOLID)
+  else
+    for y = 2, H - 4, 8 do lcd.drawLine(fl(MX), y, fl(MX), y + 3) end
+  end
+  -- Dreieck
+  col(C.tri)
+  local ax, ay = P(T.dist, 0); local bx, by = P(0, T.dist); local cx, cy = P(-T.dist, 0)
+  lcd.drawLine(fl(ax), fl(ay), fl(bx), fl(by)); lcd.drawLine(fl(bx), fl(by), fl(cx), fl(cy)); lcd.drawLine(fl(cx), fl(cy), fl(ax), fl(ay))
+  local fXS = FONT_XS or FONT_S
+  for k = 1, 3 do
+    local x, y = P(T.tp[k][1], T.tp[k][2])
+    local c = (fly and F.next == k) and C.green or C.dim
+    col(c); lcd.drawFilledRectangle(fl(x) - 2, fl(y) - 2, 5, 5)
+    txt(x + (k == 3 and -12 or 5), y + (k == 2 and -th(fXS) - 2 or 2), tostring(k), fXS, c)
+  end
+  -- Spur (alt -> neu), nur innerhalb der Karte
+  local n = #F.trail
+  if n > 1 then
+    col(C.blue)
+    local qx, qy
+    local function seg(x, y)
+      local inn = x >= 1 and x <= mw - 2 and y >= 1 and y <= H - 2
+      if inn and qx then
+        lcd.drawLine(fl(qx), fl(qy), fl(x), fl(y)); lcd.drawLine(fl(qx), fl(qy) + 1, fl(x), fl(y) + 1)
+      end
+      if inn then qx, qy = x, y else qx = nil end
+    end
+    for i = 1, n do
+      local p = F.trail[(F.tn + i - 1) % n + 1]
+      seg(P(p[1], p[2]))
+    end
+    if F.u then seg(P(F.u, F.v)) end
+  end
+  -- Modell ausserhalb der Karte: Pfeil am Rand mit Distanz zum Ursprung (falsche Aufgabe, anderer Platz)
+  if F.u then
+    local x, y = P(F.u, F.v)
+    local m = 6
+    if x < m or x > mw - m or y < m or y > H - m then
+      local dx, dy = x - MX, y - MY
+      local kx = dx > 0 and (mw - 12 - MX) / dx or (dx < 0 and (12 - MX) / dx or 1e9)
+      local ky = dy > 0 and (H - 12 - MY) / dy or (dy < 0 and (12 - MY) / dy or 1e9)
+      local k = math.min(kx, ky)
+      local ex, ey = MX + dx * k, MY + dy * k
+      local h = math.atan(dy, dx)
+      local cs, sn = math.cos(h), math.sin(h)
+      local function R(px, py) return fl(ex + px * cs - py * sn), fl(ey + px * sn + py * cs) end
+      col(C.red)
+      local x1, y1 = R(10, 0); local x2, y2 = R(-6, -7); local x3, y3 = R(-6, 7)
+      lcd.drawFilledTriangle(x1, y1, x2, y2, x3, y3)
+      local d = math.sqrt(F.u * F.u + F.v * F.v)
+      txt(4, H - th(FONT_S) - 4, d >= 1000 and string.format("Modell %.1f km weg", d / 1000) or string.format("Modell %d m weg", math.floor(d)), FONT_S, C.red)
+    else
+      -- Flugzeug
+      local h = F.hdg
+      local k = math.max(1, H / 220)
+      local cs, sn = math.cos(h), -math.sin(h)
+      local function R(px, py) return fl(x + (px * cs - py * sn) * k), fl(y + (px * sn + py * cs) * k) end
+      col(C.white)
+      local nx, ny = R(9, 0); local lx, ly = R(-6, -6); local mx, my = R(-2, 0); local rx, ry = R(-6, 6)
+      lcd.drawFilledTriangle(nx, ny, lx, ly, mx, my)
+      lcd.drawFilledTriangle(nx, ny, mx, my, rx, ry)
+    end
+  end
+  txt(4, 2, T.cls .. " " .. math.floor(T.dist) .. (T.platz and "  Platz" or ""), fXS, C.dim)
+end
+
+local function cell(x, y, label, val, c, fv)
+  local fXS = FONT_XS or FONT_S
+  txt(x, y + 2, label, fXS, C.dim)
+  txt(x, y + 2 + th(fXS), val, fv, c or C.white)
+end
+
+local function fonts(H)
+  if H >= 400 then return FONT_XXL, FONT_XL, FONT_L end
+  if H >= 260 then return FONT_XL, FONT_L, FONT_STD end
+  return FONT_L, FONT_STD, FONT_S
+end
+
+local function drawFlight(w, W, H)
+  local T, F = w.task, w.F
+  local now = os.clock()
+  local mw = math.floor(math.min(W * 0.5, H * 1.15))
+  drawMap(w, mw, H)
+  local fXS = FONT_XS or FONT_S
+  local fHuge, fBig, fMid = fonts(H)
+  -- ohne GPS-Werte (falscher Sensor, kein Fix) deutlich melden
+  if not w.gpsT or now - w.gpsT > 3 then
+    local bh = th(FONT_S) + 6
+    col(C.red); lcd.drawFilledRectangle(4, H - bh - 4, mw - 8, bh)
+    txt(mw / 2, H - bh - 1, w.src.gps and "KEIN GPS: Sensor/Fix prüfen" or "KEIN GPS-SENSOR gefunden", FONT_S, C.white, "c")
+  end
+  local x0, rx = mw + 8, W - 4
+  local cw = (W - x0) / 2
+  local r1 = math.floor(H * 0.34)
+  local rh = math.floor((H - r1) * 0.42)
+  -- Werte so gross, wie die Zelle erlaubt (Beschriftung + Wert)
+  local fVal = fBig
+  if th(fXS) + th(fHuge) + 4 <= rh and (W - x0) / 2 > 150 then fVal = fHuge end
+  -- Restzeit
+  local work = T.work * 60
+  local rest = F.tStart and (work - (now - F.tStart)) or work
+  txt(x0, 2, "REST", fXS, C.dim)
+  txt(x0, 2 + th(fXS), mmss(rest), fHuge, F.state == "ENDE" and C.red or C.white)
+  if F.state == "FLUG" then
+    txt(rx, 2, "RUNDE " .. (#F.laps + 1), fXS, C.green, "r")
+    local tn = F.next <= 3 and ("TP" .. F.next) or "ZIEL"
+    txt(rx, 2 + th(fXS), tn, fBig, C.green, "r")
+    local t = F.next <= 3 and T.tp[F.next] or {0, 0}
+    local du, dv = (F.u or 0) - t[1], (F.v or 0) - t[2]
+    txt(rx, 2 + th(fXS) + th(fBig), string.format("%d m", math.floor(math.sqrt(du * du + dv * dv))), fMid, C.white, "r")
+  else
+    txt(rx, 2, F.state == "ENDE" and "ENDE" or "BEREIT", fXS, C.blue, "r")
+    txt(rx, 2 + th(fXS) + th(fBig), F.state == "ENDE" and "Zeit um" or "Start frei", fMid, C.white, "r")
+  end
+  local fy = H - th(FONT_S) - 2
+  col(C.grid)
+  lcd.drawLine(x0 - 4, r1, W, r1); lcd.drawLine(x0 - 4, r1 + rh, W, r1 + rh); lcd.drawLine(fl(x0 + cw - 4), r1 + 2, fl(x0 + cw - 4), fy - 2)
+  local h = agl(w, w.alt)
+  cell(x0, r1 + 2, "HÖHE GPS m", h and string.format("%d", fl(h)) or "--", nil, fVal)
+  cell(x0 + cw, r1 + 2, w.spdSens and "SPEED km/h" or "SPEED km/h (Pos.)", w.spd and string.format("%d", fl(w.spd)) or "--", nil, fVal)
+  local lt = (F.lapStart and F.state == "FLUG") and mmss(now - F.lapStart) or "--"
+  cell(x0, r1 + rh + 2, "RUNDE LÄUFT", lt, nil, fVal)
+  cell(x0 + cw, r1 + rh + 2, "STRAFE", tostring(F.pen), F.pen == 0 and C.green or C.red, fVal)
+  -- Einflug (Hoehe/Speed beim Start) rechts im Feld Strafe, rot ueber dem Limit
+  if F.entry then
+    local eh, ev = F.entry.h, F.entry.v
+    local y = r1 + rh + 4 + th(fXS)
+    txt(rx, y, eh and string.format("%d m", fl(eh)) or "-- m", FONT_S, (eh and eh > T.maxH) and C.red or C.dim, "r")
+    txt(rx, y + th(FONT_S), ev and string.format("%d km/h", fl(ev)) or "-- km/h", FONT_S, (ev and ev > T.maxV) and C.red or C.dim, "r")
+  end
+  local l = F.laps[#F.laps]
+  if l then
+    txt(x0, fy, string.format("R%d  %s  %.1f %%", #F.laps, mmss(l.t), l.idx), FONT_S, C.dim)
+  elseif w.igcErr then
+    txt(x0, fy, w.igcErr, FONT_S, C.red)
+  end
+end
+
+local function drawEval(w, W, H)
+  local T, F = w.task, w.F
+  local fXS = FONT_XS or FONT_S
+  local _, fBig, fMid = fonts(H)
+  local n, tot = #F.laps, 0
+  for _, l in ipairs(F.laps) do tot = tot + l.t end
+  local y = 2
+  txt(6, y, "AUSWERTUNG  " .. T.name, fXS, C.dim)
+  y = y + th(fXS)
+  txt(6, y, string.format("%d Dreiecke", n), fBig, C.white)
+  txt(W * 0.40, y, "Zeit " .. mmss(tot), fBig, C.white)
+  txt(W - 6, y, "Strafe " .. F.pen, fBig, F.pen == 0 and C.green or C.red, "r")
+  y = y + th(fBig) + 2
+  if F.startTime then
+    local e = F.entry or {}
+    txt(6, y, string.format("Start %02d:%02d:%02d   Einflug %s m / %s km/h   %s", F.startTime.hour, F.startTime.min, F.startTime.sec,
+      e.h and tostring(fl(e.h)) or "--", e.v and tostring(fl(e.v)) or "--", F.pen == 0 and "OK" or "STRAFE"), FONT_S, C.dim)
+  else
+    txt(6, y, "Noch kein Start", FONT_S, C.dim)
+  end
+  y = y + th(FONT_S) + 4
+  col(C.grid); lcd.drawLine(0, y, W, y)
+  y = y + 3
+  local cx = {6, W * 0.20, W * 0.45, W * 0.70}
+  local hd = {"RUNDE", "ZEIT", "Ø km/h", "INDEX"}
+  for i = 1, 4 do txt(cx[i], y, hd[i], fXS, C.dim) end
+  y = y + th(fXS) + 2
+  local rh = th(fMid) + 4
+  local footH = th(FONT_S) + 10
+  local rows = math.max(1, math.floor((H - y - footH) / rh))
+  local best
+  for i, l in ipairs(F.laps) do if not best or l.t < F.laps[best].t then best = i end end
+  local maxS = math.max(0, n + (F.state == "FLUG" and 1 or 0) - rows)
+  w.evalMax = maxS
+  w.evalScroll = math.max(0, math.min(w.evalScroll or maxS, maxS))
+  local s = w.evalScroll
+  for i = 1 + s, math.min(n, s + rows) do
+    local l = F.laps[i]
+    if (i - s) % 2 == 1 then col(C.map); lcd.drawFilledRectangle(0, y, W, rh) end
+    local c = i == best and C.blue or C.white
+    txt(cx[1], y + 2, tostring(i), fMid, c)
+    txt(cx[2], y + 2, mmss(l.t), fMid, c)
+    txt(cx[3], y + 2, string.format("%.1f", l.kmh), fMid, c)
+    txt(cx[4], y + 2, string.format("%.1f %%", l.idx), fMid, c)
+    y = y + rh
+  end
+  if F.state == "FLUG" and n < s + rows then
+    txt(cx[1], y + 2, tostring(n + 1), fMid, C.dim)
+    txt(cx[2], y + 2, mmss(os.clock() - F.lapStart) .. " läuft", fMid, C.dim)
+  end
+  -- Fusszeile: schnellste Runde, Knopf NEUER FLUG (zweimal tippen)
+  local by = H - footH
+  if best then
+    txt(6, by + 5, string.format("Schnellste Runde %d:  %s · %.1f %%", best, mmss(F.laps[best].t), F.laps[best].idx), FONT_S, C.blue)
+  end
+  local armed = w.resetArmed and os.clock() - w.resetArmed < 4
+  lcd.font(FONT_S)
+  local label = armed and "NOCHMAL = NEU" or "NEUER FLUG"
+  local tw = lcd.getTextSize(label) + 16
+  w.resetBox = {x = W - tw - 4, y = by + 1, w = tw, h = footH - 3}
+  col(armed and C.red or C.grid); lcd.drawFilledRectangle(fl(W - tw - 4), by + 1, fl(tw), footH - 3)
+  txt(W - tw / 2 - 4, by + 4, label, FONT_S, C.white, "c")
+end
+
+local function paint(w)
+  colors()
+  local W, H = lcd.getWindowSize()
+  col(C.bg); lcd.drawFilledRectangle(0, 0, W, H)
+  w.resetBox = nil
+  if not w.task then
+    local _, fBig = fonts(H)
+    txt(10, 8, "SkyNav Lite: keine Aufgabe", fBig, C.white)
+    local y = 14 + th(fBig)
+    txt(10, y, "Widget lange drücken, Konfigurieren:", FONT_STD, C.dim)
+    txt(10, y + th(FONT_STD), "Neue Aufgabe auf dem Platz anlegen", FONT_STD, C.dim)
+    return
+  end
+  if w.page == 2 then drawEval(w, W, H) else drawFlight(w, W, H) end
+end
+
+local function event(w, category, value, x, y)
+  if EVT_TOUCH and category == EVT_TOUCH and (TOUCH_START == nil or value == TOUCH_START) then
+    local b = w.resetBox
+    if w.page == 2 and b and x >= b.x and x <= b.x + b.w and y >= b.y and y <= b.y + b.h then
+      local now = os.clock()
+      if w.resetArmed and now - w.resetArmed < 4 then w.resetArmed = nil; igcClose(w); newFlight(w)
+      else w.resetArmed = now end
+    else
+      w.page = w.page == 2 and 1 or 2
+      w.evalScroll = nil
+    end
+    lcd.invalidate()
+    return true
+  end
+  if EVT_KEY and category == EVT_KEY and w.page == 2 then
+    local up = KEY_ROTARY_RIGHT and value == KEY_ROTARY_RIGHT
+    local dn = KEY_ROTARY_LEFT and value == KEY_ROTARY_LEFT
+    if up or dn then w.evalScroll = (w.evalScroll or w.evalMax or 0) + (up and 1 or -1); lcd.invalidate(); return true end
+  end
+  return false
+end
+
+----------------------------------------------------------------- Konfiguration
+-- Aufgabe auf dem Platz: Startpunkt und Richtung aus der aktuellen Modellposition
+local function takePos(w)
+  if not w.lastLa then w.msg = "Kein GPS-Signal"; return end
+  w.pLat, w.pLon = math.floor(w.lastLa * 100000 + 0.5), math.floor(w.lastLo * 100000 + 0.5)
+  w.pGnd = w.alt
+  w.pGot = true
+  w.msg = "Startpunkt übernommen" .. (w.alt and string.format(", Boden %d m", fl(w.alt)) or "")
+end
+
+local function takeDir(w)
+  if not (w.lastLa and w.pLat ~= 0) then w.msg = "Zuerst Startpunkt übernehmen"; return end
+  local la0, lo0 = w.pLat / 100000, w.pLon / 100000
+  local dy = (w.lastLa - la0) * M_PER_DEG
+  local dx = (w.lastLo - lo0) * M_PER_DEG * math.cos(math.rad(la0))
+  if dx * dx + dy * dy < 30 * 30 then w.msg = "Modell mind. 30 m Richtung TP1 tragen"; return end
+  w.pDir = math.floor(math.deg(math.atan(dx, dy)) + 360.5) % 360
+  w.msg = string.format("Richtung %d° übernommen", w.pDir)
+end
+
+local function savePlatz(w)
+  if w.pLat == 0 and w.pLon == 0 then w.msg = "Startpunkt fehlt"; return end
+  local c = CLS[w.pCls] or CLS[2]
+  local t = dateNow()
+  local id = string.format("PLATZ-%04d%02d%02d-%02d%02d%02d", t.year, t.month, t.day, t.hour, t.min, t.sec)
+  local name = (w.pName ~= "" and w.pName) or string.format("Platz %d.%d. %02d:%02d", t.day, t.month, t.hour, t.min)
+  w.own[#w.own + 1] = {id = id, name = name, cls = c.name, lat = w.pLat / 100000, lon = w.pLon / 100000, elev = 0,
+    gnd = w.pGot and w.pGnd or nil, dir = w.pDir, dist = c.dist, maxH = c.maxH, maxV = c.maxV, work = c.work, platz = true}
+  w.active = id
+  if saveOwn(w) then
+    loadTasks(w); igcClose(w); newFlight(w)
+    w.msg = "Gespeichert und aktiv: " .. name
+    w.pLat, w.pLon, w.pDir, w.pName, w.pGot, w.pGnd = 0, 0, 0, "", false, nil
+  else
+    w.own[#w.own] = nil
+    w.msg = "Speichern fehlgeschlagen"
+  end
+end
+
+local function line(label) return form.addLine(label) end
+local function static(l, s) form.addStaticText(l, nil, s) end
+
+local function configure(w)
+  local function rebuild() if form.clear then pcall(form.clear); configure(w) end end
+  resolve(w, true)
+  -- Aufgabe
+  local l = line("Aufgabe")
+  if #w.tasks == 0 then
+    static(l, "keine: unten auf dem Platz anlegen")
+  else
+    local ch, sel = {}, 1
+    for i, t in ipairs(w.tasks) do
+      ch[i] = {string.format("%s%s (%s %dm)", t.platz and "* " or "", tostring(t.name or t.id), tostring(t.cls or ""), math.floor(num(t.dist, 0))), i}
+      if tostring(t.id) == tostring(w.active) then sel = i end
+    end
+    form.addChoiceField(l, nil, ch, function() return sel end, function(v)
+      sel = v
+      local t = w.tasks[v]
+      if t then w.active = tostring(t.id); saveOwn(w); loadTasks(w); igcClose(w); newFlight(w) end
+    end)
+  end
+  l = line("Neuer Flug (Wertung zurücksetzen)")
+  form.addTextButton(l, nil, "Zurücksetzen", function() igcClose(w); newFlight(w); w.msg = "Neuer Flug bereit"; rebuild(); return true end)
+  -- Sensoren
+  local function srcName(s) return s and tostring(call(s, "name") or "?") or "nicht gefunden" end
+  l = line("GPS gefunden")
+  static(l, string.format("%s / Höhe %s / Speed %s", srcName(w.src.gps), srcName(w.src.alt), w.src.spd and srcName(w.src.spd) or "aus Positionen"))
+  local function man(label, k)
+    local ln = line(label)
+    form.addSourceField(ln, nil, function() return w.man[k] end, function(v) w.man[k] = v; resolve(w, true) end)
+  end
+  man("GPS von Hand (leer = automatisch)", "gps")
+  man("GPS-Höhe von Hand", "alt")
+  man("GPS-Speed von Hand", "spd")
+  l = line("Höhe für Strafe")
+  form.addChoiceField(l, nil, {{"Automatisch", 1}, {"GPS minus Platzhöhe", 2}, {"GPS-Höhe relativ (ab Einschalten)", 3}},
+    function() return w.altMode end, function(v) w.altMode = v end)
+  l = line("Scharf-Schalter (an = neuer Flug)")
+  form.addSwitchField(l, nil, function() return w.armSw end, function(v) w.armSw = v; w.armPrev = nil end)
+  l = line("Seiten-Schalter (an = Auswertung)")
+  form.addSwitchField(l, nil, function() return w.pageSw end, function(v) w.pageSw = v; w.pagePrev = nil end)
+  -- Aufgabe auf dem Platz
+  l = line("NEUE AUFGABE AUF DEM PLATZ")
+  local c = CLS[w.pCls] or CLS[2]
+  l = line("Klasse")
+  form.addChoiceField(l, nil, {{"Light", 1}, {"Sport", 2}, {"Scale", 3}}, function() return w.pCls end, function(v) w.pCls = v; rebuild() end)
+  l = line("")
+  static(l, string.format("dTP %d m, %d min, Einflug max. %d m / %d km/h", c.dist, c.work, c.maxH, c.maxV))
+  l = line("Startpunkt (Modell in den Ursprung)")
+  form.addTextButton(l, nil, "Position Modell", function() takePos(w); rebuild(); return true end)
+  l = line("Breite (Grad)")
+  local f = form.addNumberField(l, nil, -9000000, 9000000, function() return w.pLat end, function(v) w.pLat = v; w.pGot = false end)
+  if f then pcall(f.decimals, f, 5) end
+  l = line("Länge (Grad)")
+  f = form.addNumberField(l, nil, -18000000, 18000000, function() return w.pLon end, function(v) w.pLon = v; w.pGot = false end)
+  if f then pcall(f.decimals, f, 5) end
+  l = line("Richtung zu TP1")
+  f = form.addNumberField(l, nil, 0, 359, function() return w.pDir end, function(v) w.pDir = v end)
+  if f then pcall(f.suffix, f, "°") end
+  l = line("Richtung (Modell mind. 30 m Richtung TP1)")
+  form.addTextButton(l, nil, "Peilung zum Modell", function() takeDir(w); rebuild(); return true end)
+  if form.addTextField then
+    l = line("Name (leer = Platz Datum Zeit)")
+    form.addTextField(l, nil, function() return w.pName end, function(v) w.pName = v end)
+  end
+  l = line("Aufgabe speichern und aktivieren")
+  form.addTextButton(l, nil, "Speichern", function() savePlatz(w); rebuild(); return true end)
+  if w.msg ~= "" then l = line("Meldung"); static(l, w.msg) end
+  l = line("Version")
+  static(l, "SkyNav Lite " .. VERSION)
+end
+
+local KEYS = {"gps", "alt", "spd"}
+local function read(w)
+  w.findT = -100
+  if storage.read("ver") ~= STORE_VER then return end
+  for _, k in ipairs(KEYS) do w.man[k] = validSource(storage.read(k)) end
+  w.armSw = validSource(storage.read("armSw"))
+  w.pageSw = validSource(storage.read("pageSw"))
+  local v = storage.read("altMode")
+  w.altMode = (v == 2 or v == 3) and v or 1
+  resolve(w, true)
+end
+
+local function write(w)
+  storage.write("ver", STORE_VER)
+  for _, k in ipairs(KEYS) do storage.write(k, w.man[k]) end
+  storage.write("armSw", w.armSw)
+  storage.write("pageSw", w.pageSw)
+  storage.write("altMode", w.altMode or 1)
+end
+
+local function init()
+  system.registerWidget({key = "snlite", name = "SkyNav Lite", create = create, paint = paint, wakeup = wakeup,
+    event = event, configure = configure, read = read, write = write})
+end
+
+local M = {init = init}
+M._test = {buildTask = buildTask, inSector = inSector, penalty = penalty, step = step, create = create, newFlight = newFlight, agl = agl}
+return M
