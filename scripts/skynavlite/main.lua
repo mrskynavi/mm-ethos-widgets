@@ -1,5 +1,5 @@
 -- @widget  SkyNav Lite
--- @version 0.1
+-- @version 0.2
 -- SkyNav Lite: GPS-Triangle-Training fuer Ethos mit nur einem GPS-Sensor. Gleicher Umfang wie
 -- SkyNav Lite fuer Jeti (mm-suite jeti-apps/skynav-lite): Dreieck mit Position und kurzer Spur,
 -- Piep bei Start, Wende und Runde, Strafe mit Einflughoehe/-speed, Auswertung der Runden, IGC.
@@ -13,13 +13,17 @@
 --
 -- Sensoren: GPS, GPS-Hoehe und GPS-Geschwindigkeit, automatisch gesucht (S.Port-AppID, sonst Name),
 -- einzeln von Hand waehlbar. Ohne Geschwindigkeits-Sensor rechnet das Widget sie aus den Positionen.
--- Seiten: FLUG und AUSWERTUNG. Umschalten mit dem Seiten-Schalter (an = Auswertung) oder Tippen ins Widget.
--- Neuer Flug: Scharf-Schalter (Umschalten auf an), Knopf in der Konfiguration oder auf der Auswertung
--- zweimal auf NEUER FLUG tippen. Ohne Scharf-Schalter beginnt der Flug beim ersten Ueberfliegen der Startlinie.
+-- Bedienung nur ueber Schalter (Tippen ins Widget oeffnet bei Ethos das Widget-Menue):
+--   Seiten-Schalter: an = AUSWERTUNG, aus = FLUG. Blaettern in der Auswertung: optional Poti/Schieber
+--   (ohne: die neuesten Runden). Scharf-Schalter wie beim SkyNavigator (1.9.1): Einschalten = neuer Flug;
+--   laeuft ein Flug mit mindestens einer Runde, braucht es zwei Umschaltungen innert 3 s. Dazu Knopf in der
+--   Konfiguration. Ohne Scharf-Schalter beginnt der Flug beim ersten Ueberfliegen der Startlinie.
+-- Koordinaten wie im SkyNavigator: GPS-Position in Grad (Breite/Laenge erst als Fix, wenn beide neu sind),
+-- Aufgaben mit lat/lon in Grad und lat6/lon6 als ganze Millionstel (wie feld.lua des Systemtools).
 -- Liest nur Telemetrie und Schalter, steuert nichts am Modell.
 
-local VERSION = "0.1"
-local STORE_VER = 1
+local VERSION = "0.2"
+local STORE_VER = 2
 local KMH = 3.6
 local M_PER_DEG = 111320
 local SECT = {{-67.5, 22.5}, {45, 135}, {157.5, 247.5}}   -- Sektoren im Aufgaben-System (u Richtung TP1, v Richtung TP2)
@@ -333,9 +337,12 @@ local function igcDM(x, w, pos, neg)
 end
 
 local function dateNow()
-  if os and os.date then
-    local ok, t = pcall(os.date, "*t")
-    if ok and type(t) == "table" and t.year then return t end
+  if os and os.date and os.time then
+    local okT, e = pcall(os.time)                         -- ohne gueltige Senderuhr wirft os.time einen Fehler
+    if okT and type(e) == "number" then
+      local ok, t = pcall(os.date, "*t", e)
+      if ok and type(t) == "table" and t.year then return t end
+    end
   end
   local s = math.floor(os.clock())
   return {year = 2000, month = 1, day = 1, hour = s // 3600 % 24, min = s // 60 % 60, sec = s % 60}
@@ -441,7 +448,7 @@ end
 
 ----------------------------------------------------------------- Widget
 local function create()
-  local w = {man = {}, src = {}, found = {}, altMode = 1, page = 1, pCls = 2, pDir = 0, pLat = 0, pLon = 0,
+  local w = {man = {}, src = {}, found = {}, altMode = 1, page = 1, pCls = 2, pDir = 0, pLat6 = 0, pLon6 = 0,
     pName = "", msg = "", lastInv = 0, findT = -100}
   loadTasks(w)
   newFlight(w)
@@ -455,8 +462,28 @@ local function wakeup(w)
   -- Scharf-Schalter: Umschalten auf an = neuer Flug
   if validSource(w.armSw) then
     local on = (readNumber(w.armSw) or 0) > 0
-    if on and w.armPrev == false then igcClose(w); newFlight(w) end
+    if w.armPrev ~= nil and on ~= w.armPrev then
+      local F = w.F
+      if F.state == "FLUG" and #F.laps > 0 then
+        -- laufender Flug mit Runden: zwei Umschaltungen innert 3 s (ein-aus oder aus-ein)
+        if w.armT and now - w.armT < 3 then w.armT = nil; igcClose(w); newFlight(w); w.note = "Neuer Flug: bereit"
+        else w.armT = now; w.note = "Nochmal umschalten = neuer Flug" end
+        w.noteT = now
+      elseif on then
+        igcClose(w); newFlight(w); w.note, w.noteT = "Neuer Flug: bereit", now
+      end
+    end
     w.armPrev = on
+  end
+  if w.note and now - (w.noteT or 0) > 3 then w.note = nil; w.dirty = true end
+  -- Blaettern in der Auswertung (optional): Poti/Schieber ganz links = erste Runde, ganz rechts = neueste
+  if validSource(w.scrollSrc) then
+    local v = readNumber(w.scrollSrc)
+    if v then
+      local k = (math.max(-1024, math.min(1024, v)) + 1024) / 2048
+      local s = math.floor(k * (w.evalMax or 0) + 0.5)
+      if s ~= w.evalScroll then w.evalScroll = s; w.dirty = true end
+    end
   end
   -- Seiten-Schalter: an = Auswertung (Tippen ins Widget schaltet ebenfalls um)
   if validSource(w.pageSw) then
@@ -469,10 +496,17 @@ local function wakeup(w)
   local s = speedKmh(w.src.spd)
   w.spdSens = s ~= nil
   if s then w.spd = s end
+  -- Wie im SkyNavigator: Ethos liefert Breite und Laenge als zwei Werte, die oft nicht gleichzeitig neu sind.
+  -- Ein Fix gilt erst, wenn beide neu sind, oder 0.8 s nach der ersten Aenderung (genau Nord/Sued).
   local la, lo = readPosition(w.src.gps)
   if la and lo and not (la == 0 and lo == 0) then
     w.gpsT = now
-    if la ~= w.lastLa or lo ~= w.lastLo then
+    if la ~= w.rawLa then w.newLa = true end
+    if lo ~= w.rawLo then w.newLo = true end
+    if (w.newLa or w.newLo) and w.pendT == nil then w.pendT = now end
+    w.rawLa, w.rawLo = la, lo
+    if w.pendT and ((w.newLa and w.newLo) or now - w.pendT >= 0.8) then
+      w.newLa, w.newLo, w.pendT = false, false, nil
       w.lastLa, w.lastLo = la, lo
       if w.task then step(w, now, la, lo) end
       w.dirty = true
@@ -677,7 +711,9 @@ local function drawFlight(w, W, H)
     txt(rx, y + th(FONT_S), ev and string.format("%d km/h", fl(ev)) or "-- km/h", FONT_S, (ev and ev > T.maxV) and C.red or C.dim, "r")
   end
   local l = F.laps[#F.laps]
-  if l then
+  if w.note then
+    txt(x0, fy, w.note, FONT_S, C.yellow)
+  elseif l then
     txt(x0, fy, string.format("R%d  %s  %.1f %%", #F.laps, mmss(l.t), l.idx), FONT_S, C.dim)
   elseif w.igcErr then
     txt(x0, fy, w.igcErr, FONT_S, C.red)
@@ -734,25 +770,22 @@ local function drawEval(w, W, H)
     txt(cx[1], y + 2, tostring(n + 1), fMid, C.dim)
     txt(cx[2], y + 2, mmss(os.clock() - F.lapStart) .. " läuft", fMid, C.dim)
   end
-  -- Fusszeile: schnellste Runde, Knopf NEUER FLUG (zweimal tippen)
+  -- Fusszeile: schnellste Runde, rechts mehr Runden oben/unten
   local by = H - footH
-  if best then
+  if w.note then
+    txt(6, by + 5, w.note, FONT_S, C.yellow)
+  elseif best then
     txt(6, by + 5, string.format("Schnellste Runde %d:  %s · %.1f %%", best, mmss(F.laps[best].t), F.laps[best].idx), FONT_S, C.blue)
   end
-  local armed = w.resetArmed and os.clock() - w.resetArmed < 4
-  lcd.font(FONT_S)
-  local label = armed and "NOCHMAL = NEU" or "NEUER FLUG"
-  local tw = lcd.getTextSize(label) + 16
-  w.resetBox = {x = W - tw - 4, y = by + 1, w = tw, h = footH - 3}
-  col(armed and C.red or C.grid); lcd.drawFilledRectangle(fl(W - tw - 4), by + 1, fl(tw), footH - 3)
-  txt(W - tw / 2 - 4, by + 4, label, FONT_S, C.white, "c")
+  if s > 0 or s < maxS then
+    txt(W - 6, by + 5, (s > 0 and "+ oben " or "") .. (s < maxS and "+ unten" or ""), FONT_S, C.dim, "r")
+  end
 end
 
 local function paint(w)
   colors()
   local W, H = lcd.getWindowSize()
   col(C.bg); lcd.drawFilledRectangle(0, 0, W, H)
-  w.resetBox = nil
   if not w.task then
     local _, fBig = fonts(H)
     txt(10, 8, "SkyNav Lite: keine Aufgabe", fBig, C.white)
@@ -764,41 +797,20 @@ local function paint(w)
   if w.page == 2 then drawEval(w, W, H) else drawFlight(w, W, H) end
 end
 
-local function event(w, category, value, x, y)
-  if EVT_TOUCH and category == EVT_TOUCH and (TOUCH_START == nil or value == TOUCH_START) then
-    local b = w.resetBox
-    if w.page == 2 and b and x >= b.x and x <= b.x + b.w and y >= b.y and y <= b.y + b.h then
-      local now = os.clock()
-      if w.resetArmed and now - w.resetArmed < 4 then w.resetArmed = nil; igcClose(w); newFlight(w)
-      else w.resetArmed = now end
-    else
-      w.page = w.page == 2 and 1 or 2
-      w.evalScroll = nil
-    end
-    lcd.invalidate()
-    return true
-  end
-  if EVT_KEY and category == EVT_KEY and w.page == 2 then
-    local up = KEY_ROTARY_RIGHT and value == KEY_ROTARY_RIGHT
-    local dn = KEY_ROTARY_LEFT and value == KEY_ROTARY_LEFT
-    if up or dn then w.evalScroll = (w.evalScroll or w.evalMax or 0) + (up and 1 or -1); lcd.invalidate(); return true end
-  end
-  return false
-end
 
 ----------------------------------------------------------------- Konfiguration
 -- Aufgabe auf dem Platz: Startpunkt und Richtung aus der aktuellen Modellposition
 local function takePos(w)
   if not w.lastLa then w.msg = "Kein GPS-Signal"; return end
-  w.pLat, w.pLon = math.floor(w.lastLa * 100000 + 0.5), math.floor(w.lastLo * 100000 + 0.5)
+  w.pLat6, w.pLon6 = math.floor(w.lastLa * 1e6 + 0.5), math.floor(w.lastLo * 1e6 + 0.5)
   w.pGnd = w.alt
   w.pGot = true
   w.msg = "Startpunkt übernommen" .. (w.alt and string.format(", Boden %d m", fl(w.alt)) or "")
 end
 
 local function takeDir(w)
-  if not (w.lastLa and w.pLat ~= 0) then w.msg = "Zuerst Startpunkt übernehmen"; return end
-  local la0, lo0 = w.pLat / 100000, w.pLon / 100000
+  if not (w.lastLa and w.pLat6 ~= 0) then w.msg = "Zuerst Startpunkt übernehmen"; return end
+  local la0, lo0 = w.pLat6 / 1e6, w.pLon6 / 1e6
   local dy = (w.lastLa - la0) * M_PER_DEG
   local dx = (w.lastLo - lo0) * M_PER_DEG * math.cos(math.rad(la0))
   if dx * dx + dy * dy < 30 * 30 then w.msg = "Modell mind. 30 m Richtung TP1 tragen"; return end
@@ -807,18 +819,18 @@ local function takeDir(w)
 end
 
 local function savePlatz(w)
-  if w.pLat == 0 and w.pLon == 0 then w.msg = "Startpunkt fehlt"; return end
+  if w.pLat6 == 0 and w.pLon6 == 0 then w.msg = "Startpunkt fehlt"; return end
   local c = CLS[w.pCls] or CLS[2]
   local t = dateNow()
   local id = string.format("PLATZ-%04d%02d%02d-%02d%02d%02d", t.year, t.month, t.day, t.hour, t.min, t.sec)
   local name = (w.pName ~= "" and w.pName) or string.format("Platz %d.%d. %02d:%02d", t.day, t.month, t.hour, t.min)
-  w.own[#w.own + 1] = {id = id, name = name, cls = c.name, lat = w.pLat / 100000, lon = w.pLon / 100000, elev = 0,
+  w.own[#w.own + 1] = {id = id, name = name, cls = c.name, lat = w.pLat6 / 1e6, lon = w.pLon6 / 1e6, lat6 = w.pLat6, lon6 = w.pLon6, elev = 0,
     gnd = w.pGot and w.pGnd or nil, dir = w.pDir, dist = c.dist, maxH = c.maxH, maxV = c.maxV, work = c.work, platz = true}
   w.active = id
   if saveOwn(w) then
     loadTasks(w); igcClose(w); newFlight(w)
     w.msg = "Gespeichert und aktiv: " .. name
-    w.pLat, w.pLon, w.pDir, w.pName, w.pGot, w.pGnd = 0, 0, 0, "", false, nil
+    w.pLat6, w.pLon6, w.pDir, w.pName, w.pGot, w.pGnd = 0, 0, 0, "", false, nil
   else
     w.own[#w.own] = nil
     w.msg = "Speichern fehlgeschlagen"
@@ -867,6 +879,8 @@ local function configure(w)
   form.addSwitchField(l, nil, function() return w.armSw end, function(v) w.armSw = v; w.armPrev = nil end)
   l = line("Seiten-Schalter (an = Auswertung)")
   form.addSwitchField(l, nil, function() return w.pageSw end, function(v) w.pageSw = v; w.pagePrev = nil end)
+  l = line("Auswertung blättern (Poti/Schieber, optional)")
+  form.addSourceField(l, nil, function() return w.scrollSrc end, function(v) w.scrollSrc = v end)
   -- Aufgabe auf dem Platz
   l = line("NEUE AUFGABE AUF DEM PLATZ")
   local c = CLS[w.pCls] or CLS[2]
@@ -876,14 +890,21 @@ local function configure(w)
   static(l, string.format("dTP %d m, %d min, Einflug max. %d m / %d km/h", c.dist, c.work, c.maxH, c.maxV))
   l = line("Startpunkt (Modell in den Ursprung)")
   form.addTextButton(l, nil, "Position Modell", function() takePos(w); rebuild(); return true end)
-  l = line("Breite (Grad)")
-  local f = form.addNumberField(l, nil, -9000000, 9000000, function() return w.pLat end, function(v) w.pLat = v; w.pGot = false end)
-  if f then pcall(f.decimals, f, 5) end
-  l = line("Länge (Grad)")
-  f = form.addNumberField(l, nil, -18000000, 18000000, function() return w.pLon end, function(v) w.pLon = v; w.pGot = false end)
-  if f then pcall(f.decimals, f, 5) end
+  -- von Hand: ganze Grad und Millionstel Grad (ganze Zahlen wie lat6/lon6, keine Dezimalen im Zahlenfeld)
+  local function coord(label, key, maxDeg)
+    local function deg() return w[key] < 0 and -((-w[key]) // 1000000) or w[key] // 1000000 end
+    local function frac() return math.abs(w[key]) % 1000000 end
+    local function set(d, m) local v = math.abs(d) * 1000000 + m; w[key] = (d < 0) and -v or v; w.pGot = false end
+    local ln = line(label .. " Grad")
+    form.addNumberField(ln, nil, -maxDeg, maxDeg, deg, function(v) set(v, frac()) end)
+    ln = line(label .. " Millionstel")
+    form.addNumberField(ln, nil, 0, 999999, frac, function(v) set(deg(), v) end)
+  end
+  coord("Breite", "pLat6", 90)
+  coord("Länge", "pLon6", 180)
+  if w.pLat6 ~= 0 then l = line(""); static(l, string.format("Ursprung %.6f / %.6f", w.pLat6 / 1e6, w.pLon6 / 1e6)) end
   l = line("Richtung zu TP1")
-  f = form.addNumberField(l, nil, 0, 359, function() return w.pDir end, function(v) w.pDir = v end)
+  local f = form.addNumberField(l, nil, 0, 359, function() return w.pDir end, function(v) w.pDir = v end)
   if f then pcall(f.suffix, f, "°") end
   l = line("Richtung (Modell mind. 30 m Richtung TP1)")
   form.addTextButton(l, nil, "Peilung zum Modell", function() takeDir(w); rebuild(); return true end)
@@ -905,6 +926,7 @@ local function read(w)
   for _, k in ipairs(KEYS) do w.man[k] = validSource(storage.read(k)) end
   w.armSw = validSource(storage.read("armSw"))
   w.pageSw = validSource(storage.read("pageSw"))
+  w.scrollSrc = validSource(storage.read("scrollSrc"))
   local v = storage.read("altMode")
   w.altMode = (v == 2 or v == 3) and v or 1
   resolve(w, true)
@@ -915,12 +937,14 @@ local function write(w)
   for _, k in ipairs(KEYS) do storage.write(k, w.man[k]) end
   storage.write("armSw", w.armSw)
   storage.write("pageSw", w.pageSw)
+  storage.write("scrollSrc", w.scrollSrc)
   storage.write("altMode", w.altMode or 1)
+  storage.write("pad", 0)          -- Platzhalter: am Sender ging schon der zuletzt geschriebene Wert verloren
 end
 
 local function init()
   system.registerWidget({key = "snlite", name = "SkyNav Lite", create = create, paint = paint, wakeup = wakeup,
-    event = event, configure = configure, read = read, write = write})
+    configure = configure, read = read, write = write})
 end
 
 local M = {init = init}
