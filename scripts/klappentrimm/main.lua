@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.3
+-- @version 1.4
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -184,7 +184,9 @@ end
 -- <<< END shared/tek.lua
 --
 -- Idee (Konzept 14.12.2026, Christoph):
---   Ein Geber ("Speed-Regler") laeuft linear ueber die Fahrt: -100 % = vMin, +100 % = vMax. Die Klappen- und die
+--   Ein Geber ("Speed-Regler") waehlt die Fahrt. 1.4 (Christoph 30.12.): 13 frei gewaehlte Fahrten, gleichmaessig
+--   ueber den Geber verteilt (Punkt 1 = -100 %, Punkt 7 = 0 %, Punkt 13 = +100 %, alle 16.7 %), dazwischen linear.
+--   So passen die Punkte zu einer Ethos-Kurve mit 13 Punkten. Die Klappen- und die
 --   Hoehenkurve ueber diesem Geber stellt der Pilot in Ethos selbst ein (Werte aus dem Plane-Analyzer). Lua ist nie
 --   im Steuerweg.
 --   Im Testflug fliegt man Punkt fuer Punkt (Vorgabe alle 10 km/h) und trimmt mit der normalen Hoehentrimmung. Das
@@ -211,8 +213,8 @@ local SOURCE_KEYS = {"sl", "st", "tr", "ch", "air"}
 local NUM_DEFS = {
   {key = "dev",     def = 1},    -- 1 SM GPS-Logger 3 (Fahrt automatisch), 0 Fahrt von Hand
   {key = "airUnit", def = 1},    -- Fahrt von Hand: 1 automatisch, 2 km/h, 3 kn, 4 m/s
-  {key = "vMin",    def = 45},   -- Schieber -100 % (km/h)
-  {key = "vMax",    def = 155},  -- Schieber +100 % (km/h)
+  {key = "vMin",    def = 45},   -- bis 1.3 (Bereich), frei
+  {key = "vMax",    def = 155},  -- bis 1.3, frei
   {key = "step",    def = 10},   -- Abstand der Punkte von KT Hoehe (km/h)
   {key = "cap",     def = 20},   -- Fangbereich um die Punktmitte (0.1 % Schieberweg)
   {key = "stabS",   def = 5},    -- so lange ruhig = eingetrimmt (s)
@@ -230,6 +232,10 @@ local NUM_DEFS = {
   {key = "hCurve",  def = -1},   -- 1.2: Hoehenkurve (Ethos-Index ab 0), -1 = keine
   {key = "trimF",   def = 100},  -- 1.3: Trimmwert -> Kurvenpunkt in % (100 = 1:1)
 }
+-- 1.4: 13 Fahrten (km/h), Punkt i liegt bei Geberweg -100 + 200 * (i - 1) / 12
+local NPTS = 13
+local V_DEF = {45, 50, 55, 60, 65, 70, 75, 80, 90, 100, 115, 135, 155}
+for i = 1, NPTS do NUM_DEFS[#NUM_DEFS + 1] = {key = "v" .. i, def = V_DEF[i]} end
 
 local function clamp(x, lo, hi) if x < lo then return lo elseif x > hi then return hi end return x end
 
@@ -429,20 +435,22 @@ end
 local S = nil
 
 local function grid(w)
-  local n = math.floor((w.vMax - w.vMin) / math.max(w.step, 1) + 0.5) + 1
-  if n < 2 then n = 2 end
   local P = {}
-  for i = 1, n do
-    P[i] = {v = math.floor(w.vMin + (w.vMax - w.vMin) * (i - 1) / (n - 1) + 0.5), x = -100 + 200 * (i - 1) / (n - 1)}
-  end
+  for i = 1, NPTS do P[i] = {v = w["v" .. i] or V_DEF[i], x = -100 + 200 * (i - 1) / (NPTS - 1)} end
   return P
+end
+
+local function gridKey(w)
+  local t = {}
+  for i = 1, NPTS do t[i] = tostring(w["v" .. i]) end
+  return table.concat(t, "/")
 end
 
 local function newState(w)
   local m = currentModelName()
   S = {model = m, P = grid(w), K = loadKorr(m), lockI = nil, stT = 0, ok = false, sample = nil,
     flying = false, lowT = 0, iasF = nil, slope = 0, trendT = 0, trend = 0, lastT = nil, msg = nil, saveT = 0,
-    gridKey = w.vMin .. "/" .. w.vMax .. "/" .. w.step}
+    gridKey = gridKey(w)}
 end
 
 -- Sensor (nur Fahrt), wie TEK-Kalibrierung/Polarflug: AppID 0x0A00 mit Instanz 0..15, sonst Ethos-Name
@@ -483,7 +491,15 @@ local function readIas(w)
   return ms * KMH
 end
 
-local function sollAt(w, x) return w.vMin + (clamp(x, -100, 100) + 100) / 200 * (w.vMax - w.vMin) end
+-- Soll-Fahrt am Geberweg x: linear zwischen den 13 Punkten
+local function sollAt(w, x)
+  local P = S.P
+  x = clamp(x, -100, 100)
+  for i = 2, #P do
+    if x <= P[i].x then return P[i - 1].v + (x - P[i - 1].x) / (P[i].x - P[i - 1].x) * (P[i].v - P[i - 1].v) end
+  end
+  return P[#P].v
+end
 
 -- Trimm-% -> Kurven-% (1.3, Christoph 14.12.: 1:1, Faktor nur falls der Test am Sender eine Abweichung zeigt)
 local function trimToCurve(w, c) return c * (w.trimF or 100) / 100 end
@@ -501,7 +517,7 @@ local function korrOf(v) return S and S.K[v] end
 local function step(w, now)
   if not S or S.model ~= currentModelName() then newState(w) end
   local s = S
-  local key = w.vMin .. "/" .. w.vMax .. "/" .. w.step
+  local key = gridKey(w)
   if s.gridKey ~= key then s.P, s.gridKey = grid(w), key end
   local dt = s.lastT and clamp(now - s.lastT, 0, 1) or 0
   s.lastT = now
@@ -840,7 +856,8 @@ local function paintGround(w, Wd, Hd, top)
     lcd.drawLine(gx0, math.floor(mid), gx1, math.floor(mid))
     local mx = 0.5
     for _, q in ipairs(pts) do mx = math.max(mx, math.abs(q[2])) end
-    local X = function(v) return gx0 + 10 + (v - w.vMin) / math.max(w.vMax - w.vMin, 1) * (gx1 - gx0 - 20) end
+    local v0, v1 = P[1].v, P[#P].v
+    local X = function(v) return gx0 + 10 + (v - v0) / math.max(v1 - v0, 1) * (gx1 - gx0 - 20) end
     local Y = function(d) return mid - d / mx * (gy1 - gy0) * 0.4 end
     txt(gx0 + 4, Y(mx) - fXS / 2, string.format("%+.1f %%", mx), FONT_XS, C.DIM)
     lcd.color(C.GN)
@@ -921,10 +938,13 @@ local function configure(w)
   addSrc(w, "Hoehenknueppel", "st")
   addSrc(w, "Hoehentrimmung", "tr")
 
-  form.addLine("FAHRTBEREICH")
-  addNum(w, "Schieber -100 % = km/h", "vMin", 10, 300)
-  addNum(w, "Schieber +100 % = km/h", "vMax", 20, 400)
-  addNum(w, "Punkte alle km/h", "step", 2, 50)
+  form.addLine("FAHRTEN (13 Punkte)")
+  for i = 1, NPTS do
+    addNum(w, string.format("Fahrt %d (Geber %+.0f %%) km/h", i, -100 + 200 * (i - 1) / (NPTS - 1)), "v" .. i, 10, 400)
+  end
+  local up = true
+  for i = 2, NPTS do if (w["v" .. i] or 0) <= (w["v" .. (i - 1)] or 0) then up = false end end
+  if not up then line("  ACHTUNG", "Fahrten muessen von 1 bis 13 zunehmen") end
   addNum(w, "Fangbereich +- (0.1 %)", "cap", 5, 100)
   addNum(w, "Stabil nach (s)", "stabS", 2, 30)
   addNum(w, "Stabil innerhalb +- km/h", "stabV", 1, 10)
