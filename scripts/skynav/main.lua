@@ -1,5 +1,5 @@
 -- @widget  SkyNavigator
--- @version 2.0-dev
+-- @version 2.0
 -- SkyNavigator: GPS-Triangle-Navigation fuer Ethos -- Vollbild-Widget mit Tonausgabe.
 local BAL = {}
 BAL.MM = (function()
@@ -468,7 +468,7 @@ end)()
 -- scripts/skynav/fluege/ (1 Hz, I-Record SUS, LTSK, C-Records, E-Records PEV/STA/TPC/FIN/STP,
 -- G-Record). Die App holt sie beim naechsten Sync ins Archiv und wertet sie aus.
 
-local VERSION = "2.0-dev"
+local VERSION = "2.0"
 local KMH = 3.6
 local G = 9.81
 local STORE_VER = 1
@@ -3445,7 +3445,7 @@ local function thermCalc(w, f, now, dt)
     w.therm.hMax = math.max(w.therm.hMax, f.agl)
     w.therm.h = f.agl
     if w.rz and w.rz.motT and now - w.rz.motT < 2 then w.therm.mot = true end
-    -- v2.0-dev: Wegfliegen vom naechsten TP bei jedem Fix erkennen (nicht im 1-Hz-Takt verpassbar) und
+    -- v2.0: Wegfliegen vom naechsten TP bei jedem Fix erkennen (nicht im 1-Hz-Takt verpassbar) und
     -- echtes 360-Grad-Kreissteigen (dh/dt von Gegenkurs zu Gegenkurs) messen.
     local r, T = w.rz, w.task
     if r and T and f.crs and w.state == S_STARTED then
