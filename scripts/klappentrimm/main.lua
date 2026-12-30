@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.5
+-- @version 1.6
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -219,11 +219,12 @@ local NUM_DEFS = {
   {key = "cap",     def = 20},   -- Fangbereich um die Punktmitte (0.1 % Schieberweg)
   {key = "stabS",   def = 5},    -- so lange ruhig = eingetrimmt (s)
   {key = "stabV",   def = 2},    -- erlaubte Abweichung von der Soll-Fahrt (km/h)
-  {key = "x1",      def = 0},    -- 1.0/1.1 (Klappenschar), frei
-  {key = "x2",      def = 0},
-  {key = "x3",      def = 0},
-  {key = "x4",      def = 0},
-  {key = "x5",      def = 0},
+  -- 1.6: ehemals x1..x6 (Klappenschar 1.0/1.1), gleicher Speicherplatz
+  {key = "trimM",   def = 0},    -- Hoehentrimmung: 0 automatisch, 1..6 Trimmung T1..T6, 9 Quelle von Hand
+  {key = "gapV",    def = 4},    -- Stuetzpunkte: Mindestabstand der Fahrten (km/h), 0 = 4
+  {key = "dir",     def = 0},    -- Plan-Zeile 1 liegt bei Geber: 0 -100 %, 1 +100 %
+  {key = "usePlan", def = 0},    -- 0 Plane-Analyzer-Datei verwenden (falls vorhanden), 1 Fahrten aus der Konfiguration
+  {key = "avgS",    def = 12},   -- Mittelung, solange keine Phygoide erkannt ist (s), 0 = 12
   {key = "x6",      def = 0},
   {key = "hW",      def = 100},  -- Mischer-Anteil der Hoehenkurve auf den Hoehen-Kanal (%), negativ = umgekehrt
   {key = "trimG",   def = 0},    -- 1.0-1.2 Eichung, frei
@@ -337,28 +338,72 @@ local function writeText(name, text)
   return false
 end
 
--- erflogene Trimmung: Zeilen "v=45;c=-1.25;n=3" (c in % Trimmweg, zuletzt geflogener Wert)
-local function loadKorr(m)
+-- erflogene Trimmung pro Punkt: Zeilen "i=7;v=52.3;c=-1.25;n=3" (c in % Trimmweg, zuletzt geflogener Wert).
+-- 1.6: Schluessel ist die Punktnummer (Fahrten koennen 1 km/h auseinander liegen); alte Zeilen "v=..;c=.." werden
+-- dem Punkt mit der naechsten Fahrt zugeordnet.
+local function loadKorr(m, P)
   local text = readText("korr_" .. fileTag(m) .. ".txt")
   local r = {}
-  if text then
-    for v, c, n in text:gmatch("v=([%-%d%.]+);c=([%-%d%.]+);n=(%d+)") do
-      r[math.floor(tonumber(v) + 0.5)] = {c = tonumber(c), n = tonumber(n)}
+  if not text then return r end
+  for ln in text:gmatch("[^\n]+") do
+    local i = tonumber(ln:match("i=(%d+)"))
+    local v = tonumber(ln:match("v=([%-%d%.]+)"))
+    local c, n = tonumber(ln:match("c=([%-%d%.]+)")), tonumber(ln:match("n=(%d+)"))
+    if not i and v and P then
+      local best = 1e9
+      for k, q in ipairs(P) do if math.abs(q.v - v) < best then best, i = math.abs(q.v - v), k end end
+      if best > 0.6 then i = nil end
     end
+    if i and c and n and i >= 1 and i <= NPTS then r[i] = {c = c, n = n} end
   end
   return r
 end
 
-local function saveKorr(m, K)
-  local keys = {}
-  for v in pairs(K) do keys[#keys + 1] = v end
-  table.sort(keys)
-  local t = {"# Klappentrimm: erflogene Hoehentrimmung pro Punkt (c in % Trimmweg, n Messungen)"}
-  for _, v in ipairs(keys) do
-    local e = K[v]
-    if e and e.n and e.n > 0 then t[#t + 1] = string.format("v=%d;c=%.2f;n=%d", v, e.c, e.n) end
+local function saveKorr(m, K, P)
+  local t = {"# Klappentrimm: erflogene Hoehentrimmung pro Punkt (i Punkt, v km/h, c in % Trimmweg, n Messungen)"}
+  for i = 1, NPTS do
+    local e = K[i]
+    if e and e.n and e.n > 0 then t[#t + 1] = string.format("i=%d;v=%.1f;c=%.2f;n=%d", i, P and P[i] and P[i].v or 0, e.c, e.n) end
   end
   writeText("korr_" .. fileTag(m) .. ".txt", table.concat(t, "\n") .. "\n")
+end
+
+-- Klappenplan aus dem Plane-Analyzer (mm-suite): scripts/klappentrimm/klappenplan_<Modell-ID>.lua
+--   return {model = "ASW 17", v = {133.3, ...}, flap = {-1.0, ...}, elev = {1.4, ...}, best = 7}
+-- Zeile 1..13 wie in der Tabelle "13 Punkte (Mischer)". Modell-ID wie in allen Apps (slugifyModelId):
+-- Umlaute ae/oe/ue, ss; alles ausser A-Z a-z 0-9 . - wird "-", doppelte "-" einfach, Rand ohne "-"/".".
+local function modelSlug(n)
+  local t = tostring(n or "modell")
+  t = t:gsub("^%s+", ""):gsub("%s+$", "")
+  t = t:gsub("\195\164", "ae"):gsub("\195\132", "Ae"):gsub("\195\182", "oe"):gsub("\195\150", "Oe")
+  t = t:gsub("\195\188", "ue"):gsub("\195\156", "Ue"):gsub("\195\159", "ss")
+  t = t:gsub("[^%w%.%-]+", "-"):gsub("%-%-+", "-"):gsub("^[%-%.]+", ""):gsub("[%-%.]+$", "")
+  if t == "" then return "modell" end
+  return t
+end
+
+local function loadPlan(m)
+  local tried = {modelSlug(m or currentModelName()), fileTag(m)}
+  for _, tag in ipairs(tried) do
+    local text, path = readText("klappenplan_" .. tag .. ".lua")
+    if text and load then
+      local okL, chunk = pcall(load, text, "klappenplan", "t", {})
+      local ok, t = false, nil
+      if okL and chunk then ok, t = pcall(chunk) end
+      if ok and type(t) == "table" and type(t.v) == "table" and #t.v == NPTS then
+        local good = true
+        for i = 1, NPTS do if type(t.v[i]) ~= "number" then good = false end end
+        if good then
+          t.file = path
+          if type(t.elev) ~= "table" or #t.elev ~= NPTS then t.elev = nil end
+          if type(t.flap) ~= "table" or #t.flap ~= NPTS then t.flap = nil end
+          t.best = tonumber(t.best) or 7
+          return t
+        end
+      end
+    end
+  end
+  return nil
 end
 
 -- ---------------------------------------------------------------- Kurven (Ethos)
@@ -433,24 +478,63 @@ end
 -- ---------------------------------------------------------------- Zustand
 
 local S = nil
+local SRC = {cfg = {say = 1}}   -- Quelle "Soll-Fahrt" (laeuft auch ohne Widget auf dem Bildschirm)
+local LASTW = nil                -- zuletzt benutzte Widget-Konfiguration (fuer die Quelle)
 
-local function grid(w)
+-- Stuetzpunkte (1.6, Christoph 30.12.): vom besten Gleiten (Rastpunkt) aus nach beiden Seiten nur Punkte, deren
+-- Fahrt mindestens gapV vom letzten Stuetzpunkt entfernt ist; der aeusserste Punkt ist immer dabei (ist er zu nahe,
+-- ersetzt er den vorherigen). Die uebrigen Punkte rechnet das Widget (Hoehenruder-Form aus dem Plan).
+local function supportOf(P, best, gap)
+  local sup = {}
+  best = clamp(math.floor(best or 7), 1, #P)
+  sup[best] = true
+  for _, d in ipairs({-1, 1}) do
+    local last, lastI = P[best].v, best
+    local i = best + d
+    while i >= 1 and i <= #P do
+      local edge = (i == 1 or i == #P)
+      if math.abs(P[i].v - last) >= gap then
+        sup[i], last, lastI = true, P[i].v, i
+      elseif edge then
+        if lastI ~= best then sup[lastI] = nil end
+        sup[i] = true
+      end
+      i = i + d
+    end
+  end
+  return sup
+end
+
+-- 13 Punkte: Fahrt v, Geberweg x, Hoehenruder h (Grad, nur aus dem Plan); plan darf nil sein
+local function makeGrid(w, plan)
   local P = {}
-  for i = 1, NPTS do P[i] = {v = w["v" .. i] or V_DEF[i], x = -100 + 200 * (i - 1) / (NPTS - 1)} end
-  return P
+  local usePlan = plan and (w.usePlan or 0) == 0
+  for i = 1, NPTS do
+    local r = i
+    if usePlan and (w.dir or 0) == 1 then r = NPTS + 1 - i end
+    local v = usePlan and plan.v[r] or (w["v" .. i] or V_DEF[i])
+    P[i] = {v = v, x = -100 + 200 * (i - 1) / (NPTS - 1), h = usePlan and plan.elev and plan.elev[r] or nil,
+      f = usePlan and plan.flap and plan.flap[r] or nil}
+  end
+  local best = 7
+  if usePlan then best = (w.dir or 0) == 1 and (NPTS + 1 - plan.best) or plan.best end
+  local gap = (w.gapV or 0) > 0 and w.gapV or 4
+  return P, supportOf(P, best, gap), best
 end
 
 local function gridKey(w)
-  local t = {}
-  for i = 1, NPTS do t[i] = tostring(w["v" .. i]) end
+  local t = {tostring(w.usePlan), tostring(w.dir), tostring(w.gapV)}
+  for i = 1, NPTS do t[#t + 1] = tostring(w["v" .. i]) end
   return table.concat(t, "/")
 end
 
 local function newState(w)
   local m = currentModelName()
-  S = {model = m, P = grid(w), K = loadKorr(m), lockI = nil, stT = 0, ok = false, sample = nil,
-    flying = false, lowT = 0, iasF = nil, slope = 0, trendT = 0, trend = 0, lastT = nil, msg = nil, saveT = 0,
-    gridKey = gridKey(w)}
+  local plan = loadPlan(m)
+  local P, sup, best = makeGrid(w, plan)
+  S = {model = m, plan = plan, P = P, sup = sup, best = best, K = loadKorr(m, P), lockI = nil, ok = false,
+    sample = nil, flying = false, lowT = 0, iasF = nil, slope = 0, lastT = nil, msg = nil, saveT = 0,
+    gridKey = gridKey(w), planT = os.clock(), bt = {}, bv = {}, b0 = 1}
 end
 
 -- Sensor (nur Fahrt), wie TEK-Kalibrierung/Polarflug: AppID 0x0A00 mit Instanz 0..15, sonst Ethos-Name
@@ -510,19 +594,176 @@ local function hPoints(w, now)
   return S.hc
 end
 
-local function korrOf(v) return S and S.K[v] end
+local function korrOf(i) return S and S.K[i] end
+
+-- Neue Hoehenkurve (1.6): an erflogenen Punkten Kurve + Trimmung. Mit Plan (Hoehenruder-Grad h) dient die berechnete
+-- Spalte als Form: Ziel = a + b * h, a/b aus den erflogenen Punkten (kleinste Quadrate, b lernt die Umrechnung
+-- Grad -> Kurven-%), die Abweichung der erflogenen Punkte wird ueber den Geberweg dazwischen verteilt.
+-- Ohne Plan: Trimmung zwischen erflogenen Punkten linear ueber den Geberweg. Ausserhalb ohne Plan: unveraendert.
+-- Liefert je Punkt {y = neu, d = Aenderung, src = "flown"|"calc"} oder nil.
+local function newCurve(w, pts)
+  if not (S and pts) then return nil end
+  local P, out, M = S.P, {}, {}
+  for i, g in ipairs(P) do
+    local k = pointAt(pts, g.x)
+    local e = S.K[i]
+    if k then
+      out[i] = {k = k, y0 = pts[k][2]}
+      if e and e.n > 0 then
+        out[i].y, out[i].src = pts[k][2] + trimToCurve(w, e.c), "flown"
+        M[#M + 1] = i
+      end
+    end
+  end
+  if #M == 0 then return out, 0 end
+  -- Form aus dem Plan
+  local a, b = nil, nil
+  local hs = {}
+  for _, i in ipairs(M) do if P[i].h then hs[#hs + 1] = i end end
+  if #hs >= 1 and #hs == #M then
+    local sh, sy, n = 0, 0, #hs
+    for _, i in ipairs(hs) do sh, sy = sh + P[i].h, sy + out[i].y end
+    local mh, my = sh / n, sy / n
+    local sxx, sxy = 0, 0
+    for _, i in ipairs(hs) do sxx, sxy = sxx + (P[i].h - mh) ^ 2, sxy + (P[i].h - mh) * (out[i].y - my) end
+    b = (n >= 2 and sxx > 0.09 * n) and sxy / sxx or 0
+    a = my - b * mh
+  end
+  local function resid(i) return out[i].y - (a and (a + b * P[i].h) or 0) end
+  for i = 1, #P do
+    local o = out[i]
+    if o and not o.src then
+      local lo, hi = nil, nil
+      for _, j in ipairs(M) do
+        if j < i then lo = j end
+        if j > i and not hi then hi = j end
+      end
+      local r
+      if lo and hi then
+        local t = (P[i].x - P[lo].x) / (P[hi].x - P[lo].x)
+        if a then r = resid(lo) + t * (resid(hi) - resid(lo))
+        else r = out[lo].y - out[lo].y0 + t * ((out[hi].y - out[hi].y0) - (out[lo].y - out[lo].y0)) end
+      elseif a then
+        r = resid(lo or hi)
+      end
+      if r then
+        if a then o.y = a + b * P[i].h + r else o.y = o.y0 + r end
+        o.src = "calc"
+      end
+    end
+  end
+  for i = 1, #P do local o = out[i]; if o and o.y then o.y = clamp(o.y, -100, 100); o.d = o.y - o.y0 end end
+  return out, #M, a and b
+end
+
+-- ---------------------------------------------------------------- Hoehentrimmung
+
+-- 1.6 (Christoph 30.12.): das Quellenfeld bot die Trimmtasten als Schalter (Zustand) an. Jetzt direkt der Trimmwert
+-- ueber die Ethos-Kategorie Trimmung (member 0..5); automatisch = Trimmung mit Namen Hoehe/Elevator, sonst T2.
+local TRIM_NAMES = {"h\195\182h", "hoeh", "hoh", "ele", "elv", "tiefe", "pitch"}
+local function trimSource(member)
+  local cat = rawget(_G, "CATEGORY_TRIM")
+  if not (cat and system and system.getSource) then return nil end
+  local ok, s = pcall(system.getSource, {category = cat, member = member})
+  if ok and isSet(s) then return s end
+  return nil
+end
+local function trimList()
+  local out = {}
+  for m = 0, 5 do local s = trimSource(m); if s then out[#out + 1] = {srcName(s), m + 1} end end
+  return out
+end
+local function autoTrim()
+  for m = 0, 5 do
+    local s = trimSource(m)
+    local n = s and srcName(s):lower() or ""
+    for _, k in ipairs(TRIM_NAMES) do if n:find(k, 1, true) then return s end end
+  end
+  return trimSource(1)
+end
+local function trimSrc(w, now)
+  local m = w.trimM or 0
+  if m == 9 then return w.tr end
+  if not w.trS or w.trM ~= m or now - (w.trT or -99) > 10 then
+    w.trT, w.trM = now, m
+    w.trS = (m == 0) and autoTrim() or trimSource(m - 1)
+  end
+  return w.trS
+end
 
 -- ---------------------------------------------------------------- Messung (jedes wakeup)
+
+-- Phygoide (1.6, Christoph 30.12.): Fahrt hands-off nicht mehr 5 s im Band, sondern ueber eine ganze Schwingung
+-- gemittelt. Schwingungsdauer aus den Fahrt-Spitzen (gefiltert, 0.8 km/h Huerde), sonst avgS (12 s).
+local SAMPLE_DT = 0.25
+local function bufReset(s, now)
+  s.bt, s.bv, s.b0, s.bStart, s.bTrim = {}, {}, 1, now, s.trim
+  if s.lockI ~= s.pkI then s.pk, s.pkI = nil, s.lockI end  -- neuer Punkt: Sprung der Fahrt ist keine Schwingung
+  s.ok, s.sample, s.mean = false, nil, nil
+end
+local function bufAdd(s, now, v)
+  local n = #s.bt
+  if n >= s.b0 and now - s.bt[n] < SAMPLE_DT then return end
+  s.bt[n + 1], s.bv[n + 1] = now, v
+  while s.b0 < n and now - s.bt[s.b0] > 45 do s.b0 = s.b0 + 1 end
+  if s.b0 > 150 then
+    local t, v2 = {}, {}
+    for k = s.b0, #s.bt do t[#t + 1], v2[#v2 + 1] = s.bt[k], s.bv[k] end
+    s.bt, s.bv, s.b0 = t, v2, 1
+  end
+end
+local function bufMean(s, now, win)
+  local sum, n = 0, 0
+  for k = #s.bt, s.b0, -1 do
+    if now - s.bt[k] > win then break end
+    sum, n = sum + s.bv[k], n + 1
+  end
+  if n == 0 then return nil end
+  return sum / n
+end
+local function phugoid(s, now)
+  local f = s.iasF
+  if not f then return end
+  local pk = s.pk
+  if not pk then s.pk = {up = true, ext = f, extT = now}; return end
+  if pk.up then
+    if f > pk.ext then pk.ext, pk.extT = f, now
+    elseif f < pk.ext - 0.8 then
+      if pk.maxT and pk.n then
+        local per = pk.extT - pk.maxT
+        if per >= 5 and per <= 40 then s.period = s.period and (0.6 * s.period + 0.4 * per) or per; s.perT = now end
+      end
+      if pk.maxT then pk.n = true end                       -- erste ganze Schwingung nach dem Einrasten verwerfen
+      pk.maxT, pk.up, pk.ext, pk.extT = pk.extT, false, f, now
+    end
+  else
+    if f < pk.ext then pk.ext, pk.extT = f, now
+    elseif f > pk.ext + 0.8 then pk.up, pk.ext, pk.extT = true, f, now end
+  end
+  if s.perT and now - s.perT > 90 then s.period = nil end
+end
+local function avgWindow(w, s)
+  local base = s.period or ((w.avgS or 0) > 0 and w.avgS or 12)
+  return clamp(base, 8, 30)
+end
 
 local function step(w, now)
   if not S or S.model ~= currentModelName() then newState(w) end
   local s = S
+  -- Plan-Datei alle 30 s neu (App kopiert sie beim Sync)
+  if now - (s.planT or 0) > 30 then
+    s.planT = now
+    local plan = loadPlan(s.model)
+    if (plan and plan.file) ~= (s.plan and s.plan.file) or (plan and table.concat(plan.v, "/")) ~= (s.plan and table.concat(s.plan.v, "/")) then
+      s.plan, s.gridKey = plan, nil
+    end
+  end
   local key = gridKey(w)
-  if s.gridKey ~= key then s.P, s.gridKey = grid(w), key end
+  if s.gridKey ~= key then s.P, s.sup, s.best = makeGrid(w, s.plan); s.gridKey = key end
   local dt = s.lastT and clamp(now - s.lastT, 0, 1) or 0
   s.lastT = now
 
-  s.x, s.stick, s.trim, s.ias = pct(w.sl), pct(w.st), pct(w.tr), readIas(w)
+  s.x, s.stick, s.trim, s.ias = pct(w.sl), pct(w.st), pct(trimSrc(w, now)), readIas(w)
   s.hasAir = s.ias ~= nil
 
   -- am Boden / im Flug
@@ -537,6 +778,7 @@ local function step(w, now)
       s.iasF = prev + (1 - math.exp(-dt / 1.0)) * (s.ias - prev)
       if dt > 0 then s.slope = s.slope + (1 - math.exp(-dt / 1.5)) * ((s.iasF - prev) / dt - s.slope) end
     else s.iasF = s.ias end
+    phugoid(s, now)
   end
 
   -- Punkt am Schieber
@@ -548,34 +790,37 @@ local function step(w, now)
   s.soll = sollAt(w, s.x)
   local lock = math.abs(s.off) <= (w.cap or 20) / 10
   if lock and s.lockI ~= bi then
-    s.lockI, s.stT, s.ok, s.sample, s.trendT = bi, 0, false, nil, 0
-    if (w.tones or 1) == 1 then haptic(); tone(1200, 60); if s.flying then sayKmh(P[bi].v) end end
+    s.lockI = bi
+    bufReset(s, now)
+    if (w.tones or 1) == 1 then
+      haptic(); tone(1200, 60)
+      -- Ansage macht die Quelle "Soll-Fahrt", wenn sie laeuft
+      if s.flying and not (SRC.activeT and now - SRC.activeT < 2) then sayKmh(P[bi].v) end
+    end
   elseif not lock and s.lockI then
-    s.lockI, s.stT, s.ok, s.sample = nil, 0, false, nil
+    s.lockI, s.ok, s.sample = nil, false, nil
   end
   if not lock then s.state = "frei"; return end
 
   local neutral = s.stick == nil or math.abs(s.stick) <= 5
-  local dv = s.ias and (s.ias - s.soll) or nil
-  if not s.flying or not s.ias then s.state, s.stT = (s.ias and "boden" or "nofahrt"), 0; return end
-  if not neutral then s.state, s.stT, s.trendT = "kn", 0, 0; return end
-  if dv and math.abs(dv) <= (w.stabV or 2) and math.abs(s.slope) < 0.6 then
-    s.stT = s.stT + dt
-  else
-    s.stT = 0
+  if not s.flying or not s.ias then s.state = (s.ias and "boden" or "nofahrt"); bufReset(s, now); return end
+  if not neutral then s.state = "kn"; bufReset(s, now); return end
+  -- neue Trimmung = neue Messung
+  if s.trim and s.bTrim and math.abs(s.trim - s.bTrim) > 0.6 then bufReset(s, now) end
+  if s.trim and not s.bTrim then s.bTrim = s.trim end
+  bufAdd(s, now, s.ias)
+  local win = avgWindow(w, s)
+  s.win, s.fill = win, now - (s.bStart or now)
+  if s.fill < win then
+    s.mean = nil
+    s.state = "mitteln"
+    return
   end
-  -- Richtung: Fahrt laeuft hands-off weg
-  if math.abs(s.slope) >= 0.5 then
-    if s.trend ~= (s.slope > 0 and 1 or -1) then s.trend, s.trendT = (s.slope > 0 and 1 or -1), 0 end
-    s.trendT = s.trendT + dt
-  else
-    s.trend, s.trendT = 0, 0
-  end
-
-  if s.stT >= (w.stabS or 5) and s.trim then
-    -- eingetrimmt: Trimmstellung fuer diesen Punkt merken (waehrend es ruhig bleibt, laufend nachfuehren)
-    local v = P[bi].v
-    local e = s.K[v] or {c = 0, n = 0}
+  s.mean = bufMean(s, now, win)
+  local dv = s.mean and (s.mean - P[bi].v) or nil
+  if dv and math.abs(dv) <= (w.stabV or 2) and s.trim then
+    -- im Mittel eingetrimmt: Trimmstellung fuer diesen Punkt merken (laufend nachfuehren)
+    local e = s.K[bi] or {c = 0, n = 0}
     -- 1.1 (Christoph 14.12.): es gilt immer der zuletzt geflogene Wert; falsch -> Punkt nochmals fliegen
     if not s.sample then
       s.sample = true
@@ -583,17 +828,14 @@ local function step(w, now)
       if (w.tones or 1) == 1 then tone(1500, 80); tone(1900, 80); haptic() end
     end
     e.c = s.trim
-    s.K[v] = e
+    s.K[bi] = e
     s.ok = true
     s.state = "ok"
-    if now - s.saveT >= 2 then s.saveT = now; saveKorr(s.model, s.K) end
-  elseif s.ok and s.stT == 0 then
-    s.ok, s.sample = false, nil
-    s.state = "ein"
-  elseif s.trendT >= 3 then
-    s.state = s.trend < 0 and "tiefe" or "hoehe"
+    if now - s.saveT >= 2 then s.saveT = now; saveKorr(s.model, s.K, P) end
   else
-    s.state = "ein"
+    s.ok, s.sample = false, nil
+    -- im Mittel zu langsam = zu viel Hoehe getrimmt -> mehr Tiefe
+    s.state = (dv and dv < 0) and "tiefe" or "hoehe"
   end
 end
 
@@ -611,23 +853,24 @@ local function takeOver(w)
   local c = hCurve(w)
   local pts = curveRead(w, c)
   if not pts then return "Hoehenkurve waehlen (Konfiguration HOEHENKURVE)" end
-  local new, n, miss = {}, 0, {}
+  local new, miss = {}, {}
   for i, p in ipairs(pts) do new[i] = {p[1], p[2]} end
-  for _, g in ipairs(S.P) do
-    local e = S.K[g.v]
-    if e and e.n > 0 then
-      local i = pointAt(pts, g.x)
-      if i then new[i][2] = new[i][2] + (trimToCurve(w, e.c) or 0); n = n + 1
-      else miss[#miss + 1] = tostring(g.v) end
-    end
+  for i, g in ipairs(S.P) do
+    local e = S.K[i]
+    if e and e.n > 0 and not pointAt(pts, g.x) then miss[#miss + 1] = string.format("%.0f", g.v) end
   end
   if #miss > 0 then return "Kein Kurvenpunkt fuer " .. table.concat(miss, ", ") .. " km/h: Punkte der Kurve pruefen" end
-  if n == 0 then return "Noch kein Punkt erflogen" end
+  local nc, nm = newCurve(w, pts)
+  if not nc or nm == 0 then return "Noch kein Punkt erflogen" end
+  local n, nCalc = 0, 0
+  for _, o in pairs(nc) do
+    if o.y then new[o.k][2] = o.y; n = n + 1; if o.src == "calc" then nCalc = nCalc + 1 end end
+  end
   backupH(w, pts)
   if not curveWrite(w, c, new) then return "Schreiben NICHT bestaetigt: Kurve in Ethos pruefen, Messungen bleiben" end
   S.K, S.hcT = {}, nil
-  saveKorr(S.model, S.K)
-  return string.format("%d Punkte uebernommen. Jetzt Hoehentrimmung auf MITTE stellen!", n)
+  saveKorr(S.model, S.K, S.P)
+  return string.format("%d Punkte uebernommen (%d erflogen, %d gerechnet). Jetzt Hoehentrimmung auf MITTE stellen!", n, n - nCalc, nCalc)
 end
 
 local function undoH(w)
@@ -652,6 +895,7 @@ local function create()
 end
 
 local function wakeup(w)
+  LASTW = w
   if not MM_ACTIVE.shouldCompute(false) then return end
   local now = os.clock()
   if (w.dev or 1) == 1 and (not w.found or now - (w.findT or -99) > (w.found and 30 or 10)) then
@@ -694,8 +938,10 @@ local function bigFont(maxH)
   return FONT_STD
 end
 
-local function cellLabel(w, v)
-  local e = korrOf(v)
+local function vTxt(v) return (math.abs(v - math.floor(v + 0.5)) < 0.05) and string.format("%.0f", v) or string.format("%.1f", v) end
+
+local function cellLabel(w, i)
+  local e = korrOf(i)
   if not (e and e.n > 0) then return nil end
   local y = trimToCurve(w, e.c)
   if y then return string.format("%+.1f%%", y) end
@@ -711,13 +957,13 @@ local function strip(w, Wd, y0, hh)
     local x = 6 + (i - 1) * cw
     local cur = (s.lockI == i)
     local near = (not s.lockI and s.near == i)
-    local lab = cellLabel(w, p.v)
+    local lab = cellLabel(w, i)
     local fill = cur and C.BL or (lab and C.OKC or C.CELL)
     lcd.color(fill)
     lcd.drawFilledRectangle(math.floor(x + 1), y0, math.floor(cw - 2), hh)
     if near then lcd.color(C.BL); lcd.drawRectangle(math.floor(x + 1), y0, math.floor(cw - 2), hh, 2) end
-    txt(x + cw / 2, y0 + 2, tostring(p.v), FONT_S, C.TXT, "c")
-    local sub = cur and "jetzt" or (near and "fangen" or (lab or "-"))
+    txt(x + cw / 2, y0 + 2, vTxt(p.v), FONT_S, s.sup[i] and C.TXT or C.DIM, "c")
+    local sub = cur and "jetzt" or (near and "fangen" or (lab or (s.sup[i] and "-" or "ber.")))
     if cur and lab then sub = lab end
     if hh >= 2 * fS + 2 then txt(x + cw / 2, y0 + 2 + fS, sub, FONT_XS, lab and C.GN or C.DIM, "c") end
   end
@@ -729,10 +975,10 @@ local STATE = {
   nofahrt = {"FAHRT FEHLT", "Konfiguration: Sensor pruefen", "YE"},
   boden   = {"AM BODEN", "Lernt erst im Flug (ueber 25 km/h)", "DG"},
   kn      = {"KNUEPPEL LOSLASSEN", "Hoehenknueppel nicht in der Mitte", "YE"},
-  ein     = {"EINFLIEGEN", "Fahrt halten, hands-off", "DG"},
-  tiefe   = {"MEHR TIEFE", "Fahrt faellt hands-off: zu viel Hoehe getrimmt", "YE"},
-  hoehe   = {"MEHR HOEHE", "Fahrt steigt hands-off: zu viel Tiefe getrimmt", "YE"},
-  ok      = {"STABIL", "eingetrimmt, Trimmung fuer diesen Punkt gespeichert", "GN"},
+  mitteln = {"MITTELN", "hands-off fliegen lassen, Phygoide wird gemittelt", "DG"},
+  tiefe   = {"MEHR TIEFE", "im Mittel zu langsam: Tiefe nachtrimmen", "YE"},
+  hoehe   = {"MEHR HOEHE", "im Mittel zu schnell: Hoehe nachtrimmen", "YE"},
+  ok      = {"STABIL", "im Mittel auf Soll, Trimmung fuer diesen Punkt gespeichert", "GN"},
 }
 
 local function paintFlight(w, Wd, Hd, top)
@@ -754,15 +1000,18 @@ local function paintFlight(w, Wd, Hd, top)
   local yL = y1 + fXS + bH + 2
   local hp = hPoints(w, os.clock())
   local hi = hp and pointAt(hp, P[pi].x)
-  txt(10, yL, string.format("Punkt %d km/h", P[pi].v), FONT_S, C.TXT)
+  txt(10, yL, string.format("Punkt %d: %s km/h%s", pi, vTxt(P[pi].v), s.sup[pi] and "" or " (gerechnet)"), FONT_S, C.TXT)
   txt(10, yL + fS, hi and string.format("Kurve H %+.1f %%", hp[hi][2]) or "Kurve H --", FONT_S, hi and C.TXT or C.DIM)
   -- Mitte: Fahrt ist + Abweichung
   local cx = Wd / 2
-  txt(cx, y1, "FAHRT IST", FONT_XS, C.DIM, "c")
-  local dv = (s.ias and s.soll) and (s.ias - s.soll) or nil
+  -- 1.6: gross die ueber die Phygoide gemittelte Fahrt (bis das Fenster voll ist: gefilterte Fahrt, grau)
+  local shown = s.mean or s.iasF or s.ias
+  local ref = s.lockI and P[s.lockI].v or s.soll
+  txt(cx, y1, s.mean and "FAHRT IM MITTEL" or "FAHRT", FONT_XS, C.DIM, "c")
+  local dv = (shown and ref) and (shown - ref) or nil
   local col = C.DIM
-  if dv then col = math.abs(dv) <= (w.stabV or 2) and C.GN or (math.abs(dv) <= 5 and C.YE or C.RD) end
-  txt(cx, y1 + fXS, s.ias and string.format("%.0f", s.ias) or "--", fBig, col, "c")
+  if dv and s.mean then col = math.abs(dv) <= (w.stabV or 2) and C.GN or (math.abs(dv) <= 5 and C.YE or C.RD) end
+  txt(cx, y1 + fXS, shown and string.format("%.0f", shown) or "--", fBig, col, "c")
   local bw, by = math.floor(Wd * 0.32), y1 + fXS + bH + 6
   local bx0 = math.floor(cx - bw / 2)
   lcd.color(C.DG); lcd.drawRectangle(bx0, by, bw, 14)
@@ -774,15 +1023,19 @@ local function paintFlight(w, Wd, Hd, top)
     lcd.color(col); lcd.drawFilledRectangle(px - 3, by - 4, 7, 20)
     txt(cx, by + 17, string.format("%+.0f km/h", dv), FONT_XS, col, "c")
   end
+  local info = s.period and string.format("Phygoide %.0f s", s.period) or "Phygoide --"
+  if s.state == "mitteln" and s.win then info = string.format("%s, mitteln %.0f/%.0f s", info, s.fill or 0, s.win)
+  elseif s.ias then info = string.format("%s, jetzt %.0f", info, s.ias) end
+  txt(cx, by + 17 + fXS, info, FONT_XS, C.DIM, "c")
   -- rechts: Korrektur des Punkts
   local rx = Wd - 10
   local p = P[pi]
-  txt(rx, y1, "TRIMM PUNKT " .. tostring(p.v), FONT_XS, C.DIM, "r")
-  local e = korrOf(p.v)
+  txt(rx, y1, "TRIMM PUNKT " .. tostring(pi), FONT_XS, C.DIM, "r")
+  local e = korrOf(pi)
   local nowT = s.trim and string.format("%+.0f %%", s.trim) or "--"
   txt(rx, y1 + fXS, nowT, FONT_XL, C.TXT, "r")
   local yR = y1 + fXS + fh(FONT_XL)
-  txt(rx, yR, e and e.n > 0 and string.format("gespeichert %s  (%dx)", cellLabel(w, p.v), e.n) or "noch nicht erflogen", FONT_XS, C.DIM, "r")
+  txt(rx, yR, e and e.n > 0 and string.format("gespeichert %s  (%dx)", cellLabel(w, pi), e.n) or "noch nicht erflogen", FONT_XS, C.DIM, "r")
   local neutral = s.stick == nil or math.abs(s.stick) <= 5
   txt(rx, yR + fXS + 2, neutral and "Knueppel neutral" or "Knueppel nicht neutral", FONT_XS, neutral and C.GN or C.YE, "r")
   -- Band: Zustand + Feinzeiger
@@ -806,7 +1059,7 @@ local function paintFlight(w, Wd, Hd, top)
     local mx = math.floor(scx + clamp(s.off, -8, 8) * ssc)
     lcd.color(lock and C.GN or C.YE); lcd.drawFilledCircle(mx, sy + 8, 5)
     local lab
-    if lock then lab = "auf Punkt " .. tostring(P[s.lockI].v)
+    if lock then lab = "auf Punkt " .. vTxt(P[s.lockI].v)
     elseif s.off > 0 then lab = string.format("< %.0f %% Richtung langsam", s.off)
     else lab = string.format("%.0f %% Richtung schnell >", -s.off) end
     txt(sx1, sy + 20, lab, FONT_XS, tc, "r")
@@ -826,25 +1079,24 @@ local function paintGround(w, Wd, Hd, top)
   for i, h in ipairs(heads) do txt(cols[i], top + 2, h, font, C.DIM) end
   local done = 0
   local hp = hPoints(w, os.clock())
+  local nc = hp and newCurve(w, hp)
   local pts = {}
   for i, p in ipairs(P) do
     local y = top + 2 + i * rowH
-    local e = korrOf(p.v)
+    local e = korrOf(i)
     local has = e and e.n > 0
     if has then done = done + 1 end
     local cc = has and C.TXT or C.DIM
-    txt(cols[1], y, tostring(p.v), font, cc)
+    txt(cols[1], y, vTxt(p.v) .. (s.sup[i] and "" or " ~"), font, cc)
     local hi = hp and pointAt(hp, p.x)
     txt(cols[2], y, hi and string.format("%+.1f %%", hp[hi][2]) or "kein Pkt", font, hi and cc or C.YE)
-    if has then
-      local yc = trimToCurve(w, e.c)
-      txt(cols[3], y, cellLabel(w, p.v), font, C.GN)
-      if yc then
-        if hi then txt(cols[4], y, string.format("%+.1f %%", hp[hi][2] + yc), font, C.TXT) end
-        pts[#pts + 1] = {p.v, yc}
-      end
+    txt(cols[3], y, has and cellLabel(w, i) or "-", font, has and C.GN or C.DIM)
+    local o = nc and nc[i]
+    if o and o.y then
+      txt(cols[4], y, string.format("%+.1f %%%s", o.y, o.src == "calc" and " ber." or ""), font, o.src == "calc" and C.CY or C.TXT)
+      pts[#pts + 1] = {p.v, o.d, o.src == "calc"}
     else
-      txt(cols[3], y, "-", font, C.DIM); txt(cols[4], y, "offen", font, C.YE)
+      txt(cols[4], y, s.sup[i] and "offen" or "-", font, s.sup[i] and C.YE or C.DIM)
     end
   end
   -- Grafik Korrektur ueber Fahrt
@@ -856,18 +1108,22 @@ local function paintGround(w, Wd, Hd, top)
     lcd.drawLine(gx0, math.floor(mid), gx1, math.floor(mid))
     local mx = 0.5
     for _, q in ipairs(pts) do mx = math.max(mx, math.abs(q[2])) end
-    local v0, v1 = P[1].v, P[#P].v
+    local v0, v1 = math.min(P[1].v, P[#P].v), math.max(P[1].v, P[#P].v)
     local X = function(v) return gx0 + 10 + (v - v0) / math.max(v1 - v0, 1) * (gx1 - gx0 - 20) end
     local Y = function(d) return mid - d / mx * (gy1 - gy0) * 0.4 end
     txt(gx0 + 4, Y(mx) - fXS / 2, string.format("%+.1f %%", mx), FONT_XS, C.DIM)
-    lcd.color(C.GN)
     for i, q in ipairs(pts) do
+      lcd.color(q[3] and C.CY or C.GN)
       lcd.drawFilledCircle(math.floor(X(q[1])), math.floor(Y(q[2])), 3)
+      lcd.color(C.DIM)
       if i > 1 then lcd.drawLine(math.floor(X(pts[i - 1][1])), math.floor(Y(pts[i - 1][2])), math.floor(X(q[1])), math.floor(Y(q[2]))) end
     end
   end
   lcd.color(C.HEAD); lcd.drawFilledRectangle(0, Hd - 2 * fS - 10, Wd, 2 * fS + 10)
-  txt(10, Hd - 2 * fS - 6, string.format("%d von %d Punkten erflogen.", done, rows), FONT_S, C.TXT)
+  local nSup = 0
+  for i = 1, rows do if s.sup[i] then nSup = nSup + 1 end end
+  txt(10, Hd - 2 * fS - 6, string.format("%d Punkte erflogen, %d Stuetzpunkte (~ = gerechnet)%s", done, nSup,
+    s.plan and "" or ", ohne Klappenplan"), FONT_S, C.TXT)
   txt(10, Hd - fS - 4, "Uebernehmen: Konfiguration oeffnen, IN KURVE H UEBERNEHMEN", FONT_XS, C.DIM)
 end
 
@@ -936,21 +1192,46 @@ local function configure(w)
   end
   addSrc(w, "Klappen-Schieber (Speed-Regler)", "sl")
   addSrc(w, "Hoehenknueppel", "st")
-  addSrc(w, "Hoehentrimmung", "tr")
+  local tl = trimList()
+  table.insert(tl, 1, {"Automatisch (Hoehe)", 0})
+  tl[#tl + 1] = {"Quelle von Hand", 9}
+  addCh(w, "Hoehentrimmung", "trimM", tl)
+  if (w.trimM or 0) == 9 then addSrc(w, "  Trimm-Quelle", "tr") end
+  local ts = trimSrc(w, os.clock())
+  local tv = pct(ts)
+  line("  gelesen", ts and string.format("%s = %s", srcName(ts), tv and string.format("%+.1f %%", tv) or "--") or "keine Trimmung gefunden")
 
+  local s = S
   form.addLine("FAHRTEN (13 Punkte)")
-  for i = 1, NPTS do
-    addNum(w, string.format("Fahrt %d (Geber %+.0f %%) km/h", i, -100 + 200 * (i - 1) / (NPTS - 1)), "v" .. i, 10, 400)
+  if s and s.plan then
+    line("  Klappenplan", (s.plan.file or ""):match("[^/]*$") .. " (Plane-Analyzer)")
+    addCh(w, "  Fahrten aus", "usePlan", {{"Klappenplan", 0}, {"Konfiguration", 1}})
+    if (w.usePlan or 0) == 0 then addCh(w, "  Plan-Zeile 1 liegt bei", "dir", {{"Geber -100 %", 0}, {"Geber +100 %", 1}}) end
+  else
+    line("  Klappenplan", "keiner (klappenplan_" .. modelSlug(currentModelName()) .. ".lua aus dem Plane-Analyzer)")
   end
-  local up = true
-  for i = 2, NPTS do if (w["v" .. i] or 0) <= (w["v" .. (i - 1)] or 0) then up = false end end
-  if not up then line("  ACHTUNG", "Fahrten muessen von 1 bis 13 zunehmen") end
+  addNum(w, "Stuetzpunkte: Abstand mind. km/h", "gapV", 1, 30)
+  if s then
+    for i, g in ipairs(s.P) do
+      local t = string.format("%s km/h", vTxt(g.v))
+      if g.f then t = t .. string.format(", Klappe %+.1f", g.f) end
+      if g.h then t = t .. string.format(", Hoehe %+.1f", g.h) end
+      t = t .. (s.sup[i] and (i == s.best and ", Stuetzpunkt (bestes Gleiten)" or ", Stuetzpunkt") or ", gerechnet")
+      if s.plan and (w.usePlan or 0) == 0 then line(string.format("  %d (Geber %+.0f %%)", i, g.x), t)
+      else addNum(w, string.format("Fahrt %d (Geber %+.0f %%) km/h", i, g.x), "v" .. i, 10, 400) end
+    end
+    local up, dn = true, true
+    for i = 2, NPTS do
+      if s.P[i].v <= s.P[i - 1].v then up = false end
+      if s.P[i].v >= s.P[i - 1].v then dn = false end
+    end
+    if not (up or dn) then line("  ACHTUNG", "Fahrten muessen von 1 bis 13 stetig zu- oder abnehmen") end
+  end
   addNum(w, "Fangbereich +- (0.1 %)", "cap", 5, 100)
-  addNum(w, "Stabil nach (s)", "stabS", 2, 30)
-  addNum(w, "Stabil innerhalb +- km/h", "stabV", 1, 10)
+  addNum(w, "Mittelung ohne Phygoide (s)", "avgS", 8, 30)
+  addNum(w, "Im Mittel innerhalb +- km/h", "stabV", 1, 10)
 
   form.addLine("HOEHENKURVE")
-  local s = S
   local cl = curveList()
   cl[#cl + 1] = {"---", -1}
   addCh(w, "Hoehenkurve (Speed-Regler)", "hCurve", cl)
@@ -958,7 +1239,7 @@ local function configure(w)
   local hp = curveRead(w, hCurve(w))
   if hp and s then
     local miss = {}
-    for _, g in ipairs(s.P) do if not pointAt(hp, g.x) then miss[#miss + 1] = tostring(g.v) end end
+    for _, g in ipairs(s.P) do if not pointAt(hp, g.x) then miss[#miss + 1] = vTxt(g.v) end end
     line("  Punkte", string.format("%d, erster %+.0f/%+.1f %%", #hp, hp[1][1], hp[1][2]))
     line("  Passend", #miss == 0 and string.format("alle %d Fahrten haben einen Kurvenpunkt", #s.P) or
       ("kein Kurvenpunkt fuer " .. table.concat(miss, ", ") .. " km/h"))
@@ -968,8 +1249,13 @@ local function configure(w)
 
   form.addLine("ERFLOGEN")
   local done = 0
-  if s then for _, p in ipairs(s.P) do local e = s.K[p.v]; if e and e.n > 0 then done = done + 1 end end end
+  if s then for i = 1, NPTS do local e = s.K[i]; if e and e.n > 0 then done = done + 1 end end end
   line("  Punkte", string.format("%d von %d erflogen", done, s and #s.P or 0))
+  local nc, b = nil, nil
+  if hp then nc, _, b = newCurve(w, hp) end
+  if nc and s and s.plan then
+    line("  Form", b and b ~= 0 and string.format("Hoehenruder-Spalte, %.1f %% Kurve pro Grad", b) or "Hoehenruder-Spalte (noch 2 Punkte noetig)")
+  end
   addNum(w, "Trimmwert in Kurve (%, 100 = 1:1)", "trimF", -200, 200)
   l = form.addLine("Trimmung in Hoehenkurve")
   form.addTextButton(l, nil, "UEBERNEHMEN", function() w.msg = takeOver(w); again() end)
@@ -996,6 +1282,83 @@ local function write(w)
   for _, d in ipairs(NUM_DEFS) do storage.write(d.key, w[d.key]) end
 end
 
+-- ---------------------------------------------------------------- Quelle "Soll-Fahrt"
+
+-- 1.6 (Christoph 30.12.): Soll-Fahrt am Speed-Regler auch ohne Widget auf dem Bildschirm. Einschalten unter
+-- Modell -> Lua; anzeigen mit einem normalen Wert-Widget. Ansage, sobald der Regler 0.6 s auf einem neuen Punkt
+-- steht; am Punkt mit dem besten Gleiten zusaetzlich ein Doppelton. Nur Anzeige/Ansage, nie im Steuerweg.
+local function srcState(now)
+  local Q = SRC
+  local m = currentModelName()
+  if Q.model ~= m or not Q.P or now - (Q.planT or -99) > 30 then
+    Q.model, Q.planT = m, now
+    local w = LASTW or create()
+    Q.P, Q.sup, Q.best = makeGrid(w, loadPlan(m))
+  end
+  return Q
+end
+
+local function srcInit(source)
+  source:value(0)
+  pcall(source.decimals, source, 1)
+  local u = rawget(_G, "UNIT_KPH") or rawget(_G, "UNIT_KMH") or rawget(_G, "UNIT_KILOMETER_PER_HOUR")
+  if u then pcall(source.unit, source, u) end
+end
+
+local function srcWakeup(source)
+  local now = os.clock()
+  local Q = srcState(now)
+  Q.activeT = (Q.cfg.say or 1) == 1 and now or nil
+  local sl = validSource(Q.cfg.sl) or (LASTW and LASTW.sl)
+  local x = pct(sl)
+  if not x then return end
+  local P = Q.P
+  x = clamp(x, -100, 100)
+  local v, bi, bd = P[#P].v, 1, 1e9
+  for i = 2, #P do
+    if x <= P[i].x then v = P[i - 1].v + (x - P[i - 1].x) / (P[i].x - P[i - 1].x) * (P[i].v - P[i - 1].v); break end
+  end
+  for i = 1, #P do local d = math.abs(x - P[i].x); if d < bd then bd, bi = d, i end end
+  local r = math.floor(v * 10 + 0.5) / 10
+  if r ~= Q.last then Q.last = r; source:value(r) end
+  -- Ansage: nur eingerastet (Fangbereich wie im Widget, Vorgabe 2 %)
+  local cap = ((LASTW and LASTW.cap) or 20) / 10
+  if bd > cap then Q.candI = nil; return end
+  if Q.saidI == nil then Q.saidI = bi; return end         -- nach dem Einschalten nichts ansagen
+  if bi == Q.saidI then Q.candI = nil; return end
+  if Q.candI ~= bi then Q.candI, Q.candT = bi, now; return end
+  if now - Q.candT >= 0.6 then
+    Q.saidI, Q.candI = bi, nil
+    if (Q.cfg.say or 1) == 1 then
+      if bi == Q.best then tone(1000, 70); tone(1400, 70) end
+      sayKmh(P[bi].v)
+    end
+  end
+end
+
+local function srcConfigure(source)
+  local Q = SRC
+  local l = form.addLine("Speed-Regler")
+  form.addSourceField(l, nil, function() return Q.cfg.sl end, function(v) Q.cfg.sl = v end)
+  l = form.addLine("Ansage beim Wechsel")
+  form.addChoiceField(l, nil, {{"Ein", 1}, {"Aus", 2}}, function() return Q.cfg.say or 1 end, function(v) Q.cfg.say = v end)
+  local q = srcState(os.clock())
+  local t = {}
+  for i, g in ipairs(q.P) do t[#t + 1] = vTxt(g.v) .. (i == q.best and "*" or "") end
+  line("Fahrten", table.concat(t, " "))
+end
+
+local function srcRead(source)
+  SRC.cfg.sl = validSource(storage.read("sl"))
+  local v = storage.read("say")
+  SRC.cfg.say = (type(v) == "number") and v or 1
+end
+
+local function srcWrite(source)
+  storage.write("sl", SRC.cfg.sl)
+  storage.write("say", SRC.cfg.say or 1)
+end
+
 local function init()
   -- Speicher: Lua-Muellabfuhr frueher starten (Vorgabe 200 % liess den Speicher bis aufs Doppelte wachsen, Ethos beendete Lua)
   if not pcall(collectgarbage, "incremental", 120, 200) then pcall(collectgarbage, "setpause", 120) end
@@ -1009,9 +1372,14 @@ local function init()
     read = read,
     write = write,
   })
+  if system.registerSource then
+    system.registerSource({key = "KTsoll", name = "Soll-Fahrt", init = srcInit, wakeup = srcWakeup,
+      configure = srcConfigure, read = srcRead, write = srcWrite})
+  end
 end
 
 local M = {init = init}
-M._test = {step = step, state = function() return S end, reset = function() S = nil end, create = create,
+M._test = {srcWakeup = srcWakeup, srcInit = srcInit, src = function() return SRC end, newCurve = newCurve,
+  supportOf = supportOf, modelSlug = modelSlug, step = step, state = function() return S end, reset = function() S = nil end, create = create,
   paint = paint, wakeup = wakeup, configure = configure, takeOver = takeOver, undoH = undoH, curveRead = curveRead}
 return M
