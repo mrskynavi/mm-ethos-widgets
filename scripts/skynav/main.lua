@@ -7127,6 +7127,8 @@ local function write(w)
 end
 
 local function init()
+  -- Speicher: Lua-Muellabfuhr frueher starten (Vorgabe 200 % liess den Speicher bis aufs Doppelte wachsen, Ethos beendete Lua)
+  if not pcall(collectgarbage, "incremental", 120, 200) then pcall(collectgarbage, "setpause", 120) end
   -- Ethos akzeptiert Widget-Schluessel nur mit weniger als 8 Zeichen.
   system.registerWidget({
     key = "skynav1", name = "SkyNavigator",

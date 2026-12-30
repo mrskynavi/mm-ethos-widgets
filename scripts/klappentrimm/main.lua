@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.4
+-- @version 1.5
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -997,6 +997,8 @@ local function write(w)
 end
 
 local function init()
+  -- Speicher: Lua-Muellabfuhr frueher starten (Vorgabe 200 % liess den Speicher bis aufs Doppelte wachsen, Ethos beendete Lua)
+  if not pcall(collectgarbage, "incremental", 120, 200) then pcall(collectgarbage, "setpause", 120) end
   system.registerWidget({
     key = "kltrim1",
     name = "Klappentrimm",
