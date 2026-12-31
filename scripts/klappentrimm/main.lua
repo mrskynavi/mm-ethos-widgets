@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.6
+-- @version 1.7
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -599,7 +599,8 @@ local function korrOf(i) return S and S.K[i] end
 -- Neue Hoehenkurve (1.6): an erflogenen Punkten Kurve + Trimmung. Mit Plan (Hoehenruder-Grad h) dient die berechnete
 -- Spalte als Form: Ziel = a + b * h, a/b aus den erflogenen Punkten (kleinste Quadrate, b lernt die Umrechnung
 -- Grad -> Kurven-%), die Abweichung der erflogenen Punkte wird ueber den Geberweg dazwischen verteilt.
--- Ohne Plan: Trimmung zwischen erflogenen Punkten linear ueber den Geberweg. Ausserhalb ohne Plan: unveraendert.
+-- Ohne Plan: Trimmung zwischen erflogenen Punkten linear ueber den Geberweg. Gerechnet werden nur Nicht-Stuetzpunkte
+-- zwischen zwei erflogenen Punkten; noch nicht erflogene Stuetzpunkte und Punkte ausserhalb bleiben unveraendert.
 -- Liefert je Punkt {y = neu, d = Aenderung, src = "flown"|"calc"} oder nil.
 local function newCurve(w, pts)
   if not (S and pts) then return nil end
@@ -632,7 +633,8 @@ local function newCurve(w, pts)
   local function resid(i) return out[i].y - (a and (a + b * P[i].h) or 0) end
   for i = 1, #P do
     local o = out[i]
-    if o and not o.src then
+    -- nur gerechnete Punkte (keine Stuetzpunkte) zwischen zwei erflogenen Punkten; nie nach aussen verlaengern
+    if o and not o.src and not (S.sup and S.sup[i]) then
       local lo, hi = nil, nil
       for _, j in ipairs(M) do
         if j < i then lo = j end
@@ -643,8 +645,6 @@ local function newCurve(w, pts)
         local t = (P[i].x - P[lo].x) / (P[hi].x - P[lo].x)
         if a then r = resid(lo) + t * (resid(hi) - resid(lo))
         else r = out[lo].y - out[lo].y0 + t * ((out[hi].y - out[hi].y0) - (out[lo].y - out[lo].y0)) end
-      elseif a then
-        r = resid(lo or hi)
       end
       if r then
         if a then o.y = a + b * P[i].h + r else o.y = o.y0 + r end
@@ -870,7 +870,7 @@ local function takeOver(w)
   if not curveWrite(w, c, new) then return "Schreiben NICHT bestaetigt: Kurve in Ethos pruefen, Messungen bleiben" end
   S.K, S.hcT = {}, nil
   saveKorr(S.model, S.K, S.P)
-  return string.format("%d Punkte uebernommen (%d erflogen, %d gerechnet). Jetzt Hoehentrimmung auf MITTE stellen!", n, n - nCalc, nCalc)
+  return string.format("%d Punkte in Kurve H (%d gerechnet). Trimmung auf MITTE!", n, nCalc)
 end
 
 local function undoH(w)
@@ -1122,9 +1122,70 @@ local function paintGround(w, Wd, Hd, top)
   lcd.color(C.HEAD); lcd.drawFilledRectangle(0, Hd - 2 * fS - 10, Wd, 2 * fS + 10)
   local nSup = 0
   for i = 1, rows do if s.sup[i] then nSup = nSup + 1 end end
-  txt(10, Hd - 2 * fS - 6, string.format("%d Punkte erflogen, %d Stuetzpunkte (~ = gerechnet)%s", done, nSup,
-    s.plan and "" or ", ohne Klappenplan"), FONT_S, C.TXT)
-  txt(10, Hd - fS - 4, "Uebernehmen: Konfiguration oeffnen, IN KURVE H UEBERNEHMEN", FONT_XS, C.DIM)
+  txt(10, Hd - 2 * fS - 6, string.format("%d erflogen, %d Stuetzp. (~ ber.)%s", done, nSup,
+    s.plan and "" or ", ohne Plan"), FONT_S, C.TXT)
+  -- 1.7: Knoepfe direkt im Bild (Christoph 31.12.). Schreibt die Kurve erst beim zweiten Tippen innert 4 s.
+  local now = os.clock()
+  if w.arm and now - w.arm.t > 4 then w.arm = nil end
+  local bh = 2 * fS + 2
+  local bw = math.floor(math.min(170, (Wd - 20) / 4))
+  local by = Hd - bh - 4
+  w.btns = {}
+  for k, b in ipairs({{"take", "UEBERNEHMEN"}, {"undo", "RUECKGAENGIG"}}) do
+    local bx = Wd - 8 - (3 - k) * (bw + 8)
+    local armed = w.arm and w.arm.id == b[1]
+    lcd.color(armed and C.YE or (b[1] == "take" and C.BL or C.DG))
+    lcd.drawFilledRectangle(bx, by, bw, bh)
+    txt(bx + bw / 2, by + 2, armed and "NOCHMAL TIPPEN" or b[2], FONT_S, armed and C.BG or C.TXT, "c")
+    txt(bx + bw / 2, by + 2 + fS, armed and "zum Bestaetigen" or (b[1] == "take" and "in Kurve H" or "letzte Uebernahme"), FONT_XS, armed and C.BG or C.DIM, "c")
+    w.btns[#w.btns + 1] = {id = b[1], x = bx, y = by, w = bw, h = bh}
+  end
+  local msg = (w.msgT and now - w.msgT < 8) and w.msg or nil
+  local line2 = msg or "Knopf 2x tippen, daneben = Konfiguration"
+  local maxW = Wd - 2 * (bw + 8) - 24
+  lcd.font(FONT_XS)
+  while #line2 > 8 and lcd.getTextSize(line2) > maxW do line2 = line2:sub(1, -6) .. ".." end
+  txt(10, Hd - fS - 4, line2, FONT_XS, msg and C.YE or C.DIM)
+end
+
+-- 1.7: Beruehrung auf einem Knopf bis und mit Loslassen abfangen (sonst oeffnet Ethos das Konfig-Menue, Hinweis aus
+-- dem TilePanel-Skript); Beruehrungen daneben gehen an Ethos (Konfiguration erreichbar wie bisher). Am Sender zu testen.
+local function killEv(value)
+  if system and system.killEvents then pcall(system.killEvents, value) end
+end
+
+local function event(w, category, value, x, y)
+  local EVT_T = rawget(_G, "EVT_TOUCH")
+  if EVT_T == nil or category ~= EVT_T then return false end
+  local START, FIN = rawget(_G, "TOUCH_START"), rawget(_G, "TOUCH_END")
+  if value == START then
+    w.tOwn = false
+    for _, b in ipairs(w.btns or {}) do
+      if x and y and x >= b.x and x <= b.x + b.w and y >= b.y and y <= b.y + b.h then
+        w.tOwn = true
+        local now = os.clock()
+        if w.arm and w.arm.id == b.id and now - w.arm.t <= 4 then
+          w.arm = nil
+          w.msg = (b.id == "take") and takeOver(w) or undoH(w)
+          w.msgT = now
+          haptic()
+        else
+          w.arm = {id = b.id, t = now}
+          tone(1000, 40)
+        end
+        lcd.invalidate()
+        killEv(value)
+        return true
+      end
+    end
+    return false
+  end
+  if w.tOwn then
+    if value == FIN then w.tOwn = false end
+    killEv(value)
+    return true
+  end
+  return false
 end
 
 local function paint(w)
@@ -1141,7 +1202,7 @@ local function paint(w)
   local hc = hCurve(w)
   if not hc then right = "KURVE H FEHLT" end
   txt(Wd - 6, 3, right, FONT_S, hc and C.DIM or C.YE, "r")
-  if s.flying or not s.hasAir then paintFlight(w, Wd, Hd, hh) else paintGround(w, Wd, Hd, hh) end
+  if s.flying or not s.hasAir then w.btns = nil; paintFlight(w, Wd, Hd, hh) else paintGround(w, Wd, Hd, hh) end
 end
 
 -- ---------------------------------------------------------------- Konfiguration
@@ -1369,6 +1430,7 @@ local function init()
     paint = paint,
     wakeup = wakeup,
     configure = configure,
+    event = event,
     read = read,
     write = write,
   })
@@ -1381,5 +1443,5 @@ end
 local M = {init = init}
 M._test = {srcWakeup = srcWakeup, srcInit = srcInit, src = function() return SRC end, newCurve = newCurve,
   supportOf = supportOf, modelSlug = modelSlug, step = step, state = function() return S end, reset = function() S = nil end, create = create,
-  paint = paint, wakeup = wakeup, configure = configure, takeOver = takeOver, undoH = undoH, curveRead = curveRead}
+  paint = paint, wakeup = wakeup, event = event, configure = configure, takeOver = takeOver, undoH = undoH, curveRead = curveRead}
 return M
