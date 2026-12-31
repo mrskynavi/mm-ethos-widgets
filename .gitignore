@@ -1,0 +1,3 @@
+scripts/*/core.luac
+scripts/*/core.ver
+__pycache__/

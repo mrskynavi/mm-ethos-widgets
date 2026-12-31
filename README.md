@@ -3,7 +3,8 @@
 Ethos-Lua-Widgets von Mächler Modelle. Der MM Flight Analyzer holt sie von hier und kopiert sie beim Anschliessen des Senders nach `scripts/<Name>/` auf den Sender.
 
 - Aufbau wie am Sender: `scripts/<Name>/main.lua` (weitere Dateien des Widgets im selben Ordner).
-- Version als Kommentar ganz oben in `main.lua`:
+- **Ab 31.12.2026 (Speicher):** Der Code der v2-Widgets steht in `scripts/<Name>/core.lua`. `main.lua` ist nur ein kleiner Starter (erzeugt von `tools/starter.py`), weil Ethos beim Start jedes `main.lua` lädt, auch von Widgets, die auf keinem Bildschirm liegen. Der Starter registriert Widget und Quellen mit gleichem Schlüssel und Namen (Einstellungen bleiben), übersetzt `core.lua` einmal zu `core.luac` (Kennung in `core.ver`, beides entsteht erst am Sender) und lädt den Kern erst, wenn das Widget angelegt wird oder eine Lua-Quelle des Widgets läuft. **Änderungen nur in `core.lua`, danach `python3 tools/starter.py` laufen lassen** (neue Kennung, Version aus `core.lua` Zeile 2; braucht `pip install lupa`). Neues Widget umstellen: `python3 tools/starter.py --convert <Ordner>`.
+- Version als Kommentar ganz oben in `core.lua` (der Starter übernimmt sie nach `main.lua`):
 
 ```lua
 -- @widget  Sollfahrt
