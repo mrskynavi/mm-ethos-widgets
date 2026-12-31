@@ -1,4 +1,6 @@
 scripts/*/core.luac
 scripts/*/core.ver
 scripts/*/starter.txt
+scripts/*/speicher_start.txt
+scripts/*/einst_*.txt
 __pycache__/

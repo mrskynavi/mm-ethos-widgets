@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.7.5
+-- @version 1.7.6
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
