@@ -1,5 +1,5 @@
 -- @widget  SkyNavigator
--- @version 2.0
+-- @version 2.0.1
 -- SkyNavigator: GPS-Triangle-Navigation fuer Ethos -- Vollbild-Widget mit Tonausgabe.
 local BAL = {}
 BAL.MM = (function()
@@ -7127,6 +7127,28 @@ local function write(w)
 end
 
 local function init()
+  -- 2.0.1 (Christoph 31.12., am Sender mit Klappentrimm bestaetigt): beginnt eine Beruehrung auf einem Knopf, faengt das
+  -- Widget sie bis und mit Loslassen ab (system.killEvents), sonst oeffnet Ethos beim Loslassen das Konfig-Menue.
+  -- Beruehrungen daneben gehen weiter an Ethos (Konfiguration erreichbar).
+  local function touchGuard(handler)
+    local function kill(v) if system.killEvents then pcall(system.killEvents, v) end end
+    return function(w, category, value, x, y)
+      if EVT_TOUCH == nil or category ~= EVT_TOUCH then return handler(w, category, value, x, y) end
+      if TOUCH_START == nil or value == TOUCH_START then
+        local r = handler(w, category, value, x, y)
+        w.tOwn = r and true or false
+        if r then kill(value) end
+        return r
+      end
+      if w.tOwn then
+        if value == TOUCH_END then w.tOwn = false end
+        handler(w, category, value, x, y)
+        kill(value)
+        return true
+      end
+      return handler(w, category, value, x, y)
+    end
+  end
   -- Speicher: Lua-Muellabfuhr frueher starten (Vorgabe 200 % liess den Speicher bis aufs Doppelte wachsen, Ethos beendete Lua)
   if not pcall(collectgarbage, "incremental", 120, 200) then pcall(collectgarbage, "setpause", 120) end
   -- Ethos akzeptiert Widget-Schluessel nur mit weniger als 8 Zeichen.
@@ -7140,7 +7162,7 @@ local function init()
       if not BAL.MM.active.shouldCompute(activeRace) then return end
       BAL.TM.wake(wakeup, w)
     end,
-    event = eventHandler,
+    event = touchGuard(eventHandler),
     configure = configure, read = read, write = write,
   })
   if system.registerSource then
