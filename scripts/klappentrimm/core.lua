@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.7.6
+-- @version 1.7.7
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -478,13 +478,29 @@ end
 -- ---------------------------------------------------------------- Zustand
 
 local S = nil
-local MEM = {lines = {}, pin = {}, flushT = -99, peak = 0, n = {}, rateT = 0}
+local MEM = {lines = {}, pin = {}, jumps = {}, flushT = -99, peak = 0, n = {}, rateT = 0}
 local function memFlush(now)
   MEM.flushT = now
   local t = {string.format("# Klappentrimm Speicher-Protokoll, Spitze %.0f KB", MEM.peak)}
   for _, l in ipairs(MEM.pin) do t[#t + 1] = l end
+  if #MEM.jumps > 0 then t[#t + 1] = "# Spruenge (bleiben stehen):" end
+  for _, l in ipairs(MEM.jumps) do t[#t + 1] = l end
+  t[#t + 1] = "# Verlauf:"
   for _, l in ipairs(MEM.lines) do t[#t + 1] = l end
   writeText("speicher.txt", table.concat(t, "\n") .. "\n")
+end
+-- Sprung festhalten (1.7.7): Abschnitt, KB, welche Widget-Kerne geladen sind
+local function memJump(tag, a, b)
+  local cores = {}
+  for d, l in pairs(rawget(_G, "MM_STARTER") or {}) do
+    if type(l) == "table" and l.core ~= nil and type(d) == "string" then cores[#cores + 1] = d .. "=" .. tostring(l.core) end
+  end
+  table.sort(cores)
+  MEM.jumps[#MEM.jumps + 1] = string.format("t=%.1f %s %.0f->%.0f KB (+%.0f) Kerne: %s", os.clock(), tag, a, b, b - a,
+    table.concat(cores, " "))
+  while #MEM.jumps > 40 do table.remove(MEM.jumps, 1) end
+  if b > MEM.peak then MEM.peak = b end
+  memFlush(os.clock())
 end
 local SRC = {cfg = {say = 1}}   -- Quelle "Soll-Fahrt" (laeuft auch ohne Widget auf dem Bildschirm)
 local LASTW = nil                -- zuletzt benutzte Widget-Konfiguration (fuer die Quelle)
@@ -758,10 +774,13 @@ end
 local function step(w, now)
   if not S or S.model ~= currentModelName() then newState(w) end
   local s = S
-  -- Plan-Datei alle 30 s neu (App kopiert sie beim Sync); 1.7.3 nur am Boden (Lesen kostet ~50 KB auf einmal)
-  if not s.flying and now - (s.planT or 0) > 30 then
+  -- Plan-Datei jede Minute neu (App kopiert sie beim Sync; 1.7.7 vorher 30 s); 1.7.3 nur am Boden (Lesen kostet ~50 KB auf einmal)
+  if not s.flying and now - (s.planT or 0) > 60 then
     s.planT = now
+    local a0 = collectgarbage("count")
     local plan = loadPlan(s.model)
+    local d0 = collectgarbage("count") - a0
+    if d0 > 20 then memJump("wakeup/plan", a0, a0 + d0) end
     if (plan and plan.file) ~= (s.plan and s.plan.file) or (plan and table.concat(plan.v, "/")) ~= (s.plan and table.concat(s.plan.v, "/")) then
       s.plan, s.gridKey = plan, nil
     end
@@ -902,19 +921,32 @@ local function create()
   return w
 end
 
+-- 1.7.7: jeden Abschnitt einzeln messen (Christoph 31.12.: +321 KB in einem wakeup, ohne Bedienung)
+local function part(tag, f, ...)
+  local a = collectgarbage("count")
+  local r = f(...)
+  local d = collectgarbage("count") - a
+  if d > 20 then memJump("wakeup/" .. tag, a, a + d) end
+  return r
+end
+
 local function wakeup(w)
   LASTW = w
   if not MM_ACTIVE.shouldCompute(false) then return end
   local now = os.clock()
-  if (w.dev or 1) == 1 and (not w.found or now - (w.findT or -99) > (w.found and 30 or 10)) then
+  w.t0 = w.t0 or now
+  -- Fahrt-Sensor suchen: ohne Treffer in der ersten Minute alle 10 s, danach jede Minute (1.7.7, vorher immer 10 s)
+  local findIv = w.found and 30 or ((now - w.t0 < 60) and 10 or 60)
+  if (w.dev or 1) == 1 and (not w.found or now - (w.findT or -99) > findIv) then
     w.findT = now
-    w.found = findAir()
+    w.found = part("findAir", findAir)
   end
-  if not w.korrT or now - w.korrT > 30 then
+  -- Korrekturdatei aendert sich nur nach einer Kalibrierung: alle 2 Minuten (vorher 30 s)
+  if not w.korrT or now - w.korrT > 120 then
     w.korrT = now
-    w.korr = MM_TEK.read(currentModelName())
+    w.korr = part("korrektur", MM_TEK.read, currentModelName())
   end
-  step(w, now)
+  part("step", step, w, now)
   if now - w.lastInv >= 0.3 then w.lastInv = now; lcd.invalidate() end
 end
 
@@ -1373,7 +1405,7 @@ end
 local function srcState(now)
   local Q = SRC
   local m = currentModelName()
-  if Q.model ~= m or not Q.P or now - (Q.planT or -99) > 30 then
+  if Q.model ~= m or not Q.P or now - (Q.planT or -99) > 60 then
     Q.model, Q.planT = m, now
     local w = LASTW or create()
     Q.P, Q.sup, Q.best = makeGrid(w, loadPlan(m))
@@ -1453,7 +1485,8 @@ local function memNote(tag, a, b)
   if b > MEM.peak then MEM.peak = b end
   MEM.n[tag] = (MEM.n[tag] or 0) + 1
   local jump = b - a > 30
-  if jump or now - MEM.flushT >= 1 then
+  if jump then memJump(tag, a, b) end
+  if jump or now - MEM.flushT >= 10 then
     local rate = {}
     for k, v in pairs(MEM.n) do rate[#rate + 1] = k .. "=" .. v end
     MEM.lines[#MEM.lines + 1] = string.format("t=%.1f %s %.0f->%.0f KB%s (Aufrufe %s)", now, tag, a, b,

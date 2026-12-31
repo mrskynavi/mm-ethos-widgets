@@ -209,6 +209,42 @@ end
 -- Kern laden -----------------------------------------------------------------------------------------------
 local LIBS = {lcd = true, math = true, string = true, table = true, os = true, io = true, utf8 = true,
   model = true, form = true, coroutine = true, bit32 = true, debug = true}
+-- Dateizugriffe der Kerne (Verdacht 31.12.: jedes io.open kostet am Sender viel Lua-Speicher, fehlende Dateien
+-- werden von mehreren Widgets alle paar Sekunden unter mehreren Pfaden probiert). Der Stellvertreter merkt sich
+-- fehlende Dateien 60 s lang (kein erneutes io.open) und haelt jedes Oeffnen fest, das mehr als 20 KB kostet.
+local MISS = MM_STARTER.ioMiss or {}
+MM_STARTER.ioMiss = MISS
+local function jump(what, a, b)
+  log(string.format("SPRUNG %s: %.0f -> %.0f KB (+%.0f)", what, a, b, b - a))
+end
+local function missing(key)
+  local t = MISS[key]
+  return t and now() >= t and now() - t < 60
+end
+local function ioOpen(p, mode)
+  mode = mode or "r"
+  local key, rd = tostring(p), mode:sub(1, 1) == "r"
+  if rd and missing(key) then return nil, key .. ": fehlt" end
+  local a = kb()
+  local ok, h, e = pcall(io.open, p, mode)
+  local b = kb()
+  if b - a > 20 then jump("io.open " .. key .. " (" .. mode .. (ok and h and ", ok" or ", fehlt") .. ")", a, b) end
+  if ok and h then MISS[key] = nil; return h end
+  if rd then MISS[key] = now() end
+  return nil, ok and e or h
+end
+local function ioLoadfile(p, mode, env)
+  local key = tostring(p)
+  if missing(key) then return nil, key .. ": fehlt" end
+  local a = kb()
+  local f, e
+  if env ~= nil then f, e = loadfile(p, mode, env) else f, e = loadfile(p, mode) end
+  local b = kb()
+  if b - a > 20 then jump("loadfile " .. key .. (f and " (ok)" or " (fehlt)"), a, b) end
+  if not f and tostring(e):find("open") then MISS[key] = now() end
+  return f, e
+end
+
 local function makeEnv()
   -- system: Registrierung abfangen, alles andere vom echten system
   local sp = {
@@ -220,7 +256,8 @@ local function makeEnv()
   pcall(function() for k, v in pairs(system) do if sp[k] == nil then sp[k] = v end end end)
   setmetatable(sp, {__index = system})
   local stp = setmetatable({read = stRead, write = stWrite}, {__index = storage})
-  local env = {system = sp, storage = stp}
+  local iop = setmetatable({open = ioOpen}, {__index = io})
+  local env = {system = sp, storage = stp, io = iop, loadfile = ioLoadfile}
   -- haeufige Namen direkt in die Umgebung (schneller als der Umweg ueber __index)
   pcall(function()
     for k, v in pairs(_G) do
