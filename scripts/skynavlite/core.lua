@@ -1,5 +1,5 @@
 -- @widget  SkyNav Lite
--- @version 2.0.4
+-- @version 2.0.5
 -- SkyNav Lite: GPS-Triangle-Training fuer Ethos mit nur einem GPS-Sensor. Gleicher Umfang wie
 -- SkyNav Lite fuer Jeti (mm-suite jeti-apps/skynav-lite): Dreieck mit Position und kurzer Spur,
 -- Piep bei Start, Wende und Runde, Strafe mit Einflughoehe/-speed, Auswertung der Runden, IGC.
@@ -27,7 +27,7 @@
 -- bei Start, Wende und Runde kurz.
 -- Liest nur Telemetrie und Schalter, steuert nichts am Modell.
 
-local VERSION = "2.0.4"
+local VERSION = "2.0.5"
 -- Gemeinsame Bausteine der 2.0-Widgets (wie SkyNavigator 2.0, Zweig v2): nur das aktive Widget rechnet,
 -- Hoehe absolut/relativ (GAlt), IGC-Datum und GPS-Zeit
 local MM = (function()

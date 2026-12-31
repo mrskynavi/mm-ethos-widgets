@@ -47,7 +47,18 @@ local function now() return os.clock() end
 local function log(s)
   LOG[#LOG + 1] = string.format("%7.1f s  %s %s", now(), DIR, s)
   if #LOG > 200 then table.remove(LOG, 1) end
-  if not MM_STARTER.logPath and base() then MM_STARTER.logPath = base() .. "speicher_start.txt" end
+  if not MM_STARTER.logPath then
+    -- immer im Ordner klappentrimm, wenn es ihn gibt (sonst im Ordner dieses Widgets)
+    local kt = "/scripts/klappentrimm/"
+    local h = open(kt .. "main.lua", "r")
+    if h then pcall(h.close, h) else kt = base() end
+    if kt then
+      MM_STARTER.logPath = kt .. "speicher_start.txt"
+      -- Protokoll des letzten Laufs (z. B. mit Absturz) nicht ueberschreiben, sondern aufheben
+      local old = readAll(MM_STARTER.logPath)
+      if old and #old > 0 then writeAll(kt .. "speicher_start_vorher.txt", old) end
+    end
+  end
   if MM_STARTER.logPath then writeAll(MM_STARTER.logPath, table.concat(LOG, "\n") .. "\n") end
 end
 
@@ -345,12 +356,12 @@ local function W(name)
       end
     end
     if name == "wakeup" and L.loadT then
-      -- Speicher nach 20 s und 120 s festhalten (lebend = nach vollem Aufraeumen)
-      -- dann alle 5 Minuten (zeigt, ob der Speicher ohne Bedienung steigt)
+      -- Speicher nach 20 s und 60 s festhalten (lebend = nach vollem Aufraeumen)
+      -- dann jede Minute (zeigt, ob der Speicher ohne Bedienung steigt)
       local t = now() - L.loadT
       L.nextM = L.nextM or 20
       if t > L.nextM then
-        L.nextM = L.nextM < 120 and 120 or L.nextM + 300
+        L.nextM = L.nextM < 60 and 60 or L.nextM + 60
         local raw = kb()
         log(string.format("laufend %.0f s: roh %.0f KB, lebend %.0f KB", t, raw, live()))
       end

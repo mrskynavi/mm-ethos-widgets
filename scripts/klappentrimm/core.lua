@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.7.7
+-- @version 1.7.8
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -481,6 +481,12 @@ local S = nil
 local MEM = {lines = {}, pin = {}, jumps = {}, flushT = -99, peak = 0, n = {}, rateT = 0}
 local function memFlush(now)
   MEM.flushT = now
+  if not MEM.kept then
+    -- 1.7.8: Protokoll des letzten Laufs (Absturz) beim Neustart aufheben statt ueberschreiben
+    MEM.kept = true
+    local old = readText("speicher.txt")
+    if old and #old > 0 then writeText("speicher_vorher.txt", old) end
+  end
   local t = {string.format("# Klappentrimm Speicher-Protokoll, Spitze %.0f KB", MEM.peak)}
   for _, l in ipairs(MEM.pin) do t[#t + 1] = l end
   if #MEM.jumps > 0 then t[#t + 1] = "# Spruenge (bleiben stehen):" end
