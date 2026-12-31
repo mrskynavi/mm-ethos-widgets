@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.7.1
+-- @version 1.7.2
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -478,6 +478,13 @@ end
 -- ---------------------------------------------------------------- Zustand
 
 local S = nil
+local MEM = {lines = {}, flushT = -99, peak = 0, n = {}, rateT = 0}
+local function memFlush(now)
+  MEM.flushT = now
+  local t = {string.format("# Klappentrimm Speicher-Protokoll, Spitze %.0f KB", MEM.peak)}
+  for _, l in ipairs(MEM.lines) do t[#t + 1] = l end
+  writeText("speicher.txt", table.concat(t, "\n") .. "\n")
+end
 local SRC = {cfg = {say = 1}}   -- Quelle "Soll-Fahrt" (laeuft auch ohne Widget auf dem Bildschirm)
 local LASTW = nil                -- zuletzt benutzte Widget-Konfiguration (fuer die Quelle)
 
@@ -1194,16 +1201,28 @@ local function paint(w)
   colors()
   lcd.color(C.BG); lcd.drawFilledRectangle(0, 0, Wd, Hd)
   if not S then step(w, os.clock()) end
+  -- 1.7.2: Speicher je Abschnitt der ersten 3 Bilder ins Protokoll (am Sender sprang das erste Bild um 76 KB)
+  local ph = (w.nPaint or 0) < 3 and {w.memKB} or nil
+  w.nPaint = (w.nPaint or 0) + 1
+  if ph then ph[#ph + 1] = collectgarbage("count") end
   local s = S
   local hh = fh(FONT_S) + 6
   lcd.color(C.HEAD); lcd.drawFilledRectangle(0, 0, Wd, hh)
   txt(6, 3, "TEST", FONT_S, C.YE)
   txt(70, 3, string.format("KLAPPENTRIMM  %s  Lua %.0f KB", tostring(s.model or ""), w.memKB or 0), FONT_S, C.CY)
   local right = s.flying and string.format("Punkt %d / %d", s.lockI or s.near or 0, #s.P) or "AM BODEN"
+  if ph then ph[#ph + 1] = collectgarbage("count") end
   local hc = hCurve(w)
   if not hc then right = "KURVE H FEHLT" end
   txt(Wd - 6, 3, right, FONT_S, hc and C.DIM or C.YE, "r")
+  if ph then ph[#ph + 1] = collectgarbage("count") end
   if s.flying or not s.hasAir then w.btns = nil; paintFlight(w, Wd, Hd, hh) else paintGround(w, Wd, Hd, hh) end
+  if ph then
+    ph[#ph + 1] = collectgarbage("count")
+    MEM.lines[#MEM.lines + 1] = string.format("Bild %d (%s): Start %.0f, Zustand %+.0f, Kopf %+.0f, Kurve %+.0f, Inhalt %+.0f KB",
+      w.nPaint, (s.flying or not s.hasAir) and "Flug" or "Boden", ph[1], ph[2] - ph[1], ph[3] - ph[2], ph[4] - ph[3], ph[5] - ph[4])
+    memFlush(os.clock())
+  end
 end
 
 -- ---------------------------------------------------------------- Konfiguration
@@ -1427,13 +1446,6 @@ end
 -- 1.7.1 Speicher-Protokoll (Christoph 31.12.: "Lua has used too much RAM" 2 s nach dem Anzeigen). Schreibt
 -- scripts/klappentrimm/speicher.txt: Lua-Speicher (KB) vor/nach jedem Aufruf, jede Sekunde und sofort bei einem
 -- Sprung > 30 KB; die letzten Zeilen zeigen nach dem Abbruch, welcher Aufruf wie viel brauchte.
-local MEM = {lines = {}, flushT = -99, peak = 0, n = {}, rateT = 0}
-local function memFlush(now)
-  MEM.flushT = now
-  local t = {string.format("# Klappentrimm Speicher-Protokoll, Spitze %.0f KB", MEM.peak)}
-  for _, l in ipairs(MEM.lines) do t[#t + 1] = l end
-  writeText("speicher.txt", table.concat(t, "\n") .. "\n")
-end
 local function memNote(tag, a, b)
   local now = os.clock()
   if b > MEM.peak then MEM.peak = b end
