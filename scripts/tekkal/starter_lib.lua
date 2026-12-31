@@ -396,7 +396,7 @@ local function loadCore()
 end
 
 -- Widget-Felder: erst beim ersten Aufruf laden
-local function W(name)
+local function rawW(name)
   return function(w, ...)
     if not loadCore() then
       if name == "create" then return {} end
@@ -459,7 +459,7 @@ local function W(name)
   end
 end
 -- Quellen: laden den Kern beim ersten Aufruf
-local function S(key, name)
+local function rawS(key, name)
   return function(...)
     if not loadCore() then
       if name == "write" then keepWrite(key) end
@@ -473,7 +473,7 @@ local function S(key, name)
   end
 end
 -- Quellen, die ohne geladenen Kern selbst etwas Einfaches tun
-local function I(key, name, idle)
+local function rawI(key, name, idle)
   return function(...)
     if L.core then
       local f = L.s[key] and L.s[key][name]
@@ -482,6 +482,25 @@ local function I(key, name, idle)
     end
     return idle(...)
   end
+end
+
+-- Rueckgabewerte: Ethos raeumt sie bei wakeup offenbar nicht weg, jeder bleibt fuer immer auf dem Lua-Stapel liegen
+-- (31.12.: 2 Werte pro wakeup -> +20/40/80/160/320 KB, Absturz). Darum gibt nur create (das Widget) und event
+-- (verbraucht ja/nein) genau einen Wert zurueck, alles andere nichts -- egal was der Kern liefert.
+local function W(name)
+  local f = rawW(name)
+  if name == "create" or name == "event" then
+    return function(...) local r = f(...); return r end
+  end
+  return function(...) f(...) end
+end
+local function S(key, name)
+  local f = rawS(key, name)
+  return function(...) f(...) end
+end
+local function I(key, name, idle)
+  local f = rawI(key, name, idle)
+  return function(...) f(...) end
 end
 
 local function boot()

@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.7.11
+-- @version 1.7.12
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -723,9 +723,7 @@ local function autoTrim()
   end
   return trimSource(1)
 end
--- 1.7.11: Am Sender (Ethos 1.6.8) waechst mit dem Lesen der Trimmung eine Liste, die nie frei wird (Protokoll 31.12.:
--- Spruenge +40/80/160/320 KB nur in step/trimmwert). Darum die Quelle einmal holen und behalten, Name, Kategorie und
--- Maximum nicht jedes Mal abfragen und den Wert nur so oft lesen wie noetig.
+-- 1.7.11: Quelle einmal holen und behalten, den Wert nur so oft lesen wie noetig (weniger Rechenzeit).
 local function trimSrc(w, now)
   local m = w.trimM or 0
   local md = S and S.model
@@ -1531,12 +1529,21 @@ local function memNote(tag, a, b)
     memFlush(now)
   end
 end
+-- 1.7.12: nur create gibt etwas zurueck. Vorher kamen aus jedem wakeup zwei Werte (nil, nil), die Ethos liegen liess:
+-- dieses Protokoll war damit selbst die Ursache des langsamen Anstiegs seit 1.7.1.
 local function memWrap(tag, f)
+  if tag == "create" then
+    return function(...)
+      local a = collectgarbage("count")
+      local r = f(...)
+      memNote(tag, a, collectgarbage("count"))
+      return r
+    end
+  end
   return function(...)
     local a = collectgarbage("count")
-    local r1, r2 = f(...)
+    f(...)
     memNote(tag, a, collectgarbage("count"))
-    return r1, r2
   end
 end
 
