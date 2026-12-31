@@ -210,6 +210,8 @@ local function guardedRead(tag, fn, ...)
   if not okR then error(r, 0) end
   local empty = #rec > 0
   for _, e in ipairs(rec) do if e.v ~= nil then empty = false; break end end
+  -- schon beim ersten erfolgreichen Lesen sichern, nicht erst wenn Ethos schreibt
+  if not empty then saveBackup(tag, rec) end
   if empty then
     local list, byKey = loadBackup(tag)
     if list then
@@ -338,6 +340,7 @@ local function loadCore()
   if not ok then
     L.err = tostring(e)
     log(string.format("FEHLER beim Laden: %s (vor %.0f KB)", L.err, before))
+    if base() then writeAll(base() .. "starter.txt", L.err .. "\n") end
     return false
   end
   L.core = true
@@ -354,7 +357,18 @@ local function W(name)
       if name == "write" then keepWrite(nil) end
       if name == "paint" and lcd then
         pcall(lcd.color, lcd.RGB and lcd.RGB(255, 80, 80) or 0)
-        pcall(lcd.drawText, 4, 4, "Fehler " .. DIR .. ": " .. tostring(L.err))
+        -- umbrechen, sonst ist der eigentliche Grund rechts abgeschnitten
+        pcall(function()
+          if FONT_S then lcd.font(FONT_S) end
+          local wd = lcd.getWindowSize()
+          local cw, ch = lcd.getTextSize("0")
+          local n = math.max(20, math.floor((wd - 8) / math.max(1, cw)))
+          local t, y = "Fehler " .. DIR .. ": " .. tostring(L.err):gsub("%c", " "), 4
+          while #t > 0 do
+            lcd.drawText(4, y, t:sub(1, n))
+            t, y = t:sub(n + 1), y + ch + 2
+          end
+        end)
       end
       return name == "event" and false or nil
     end
