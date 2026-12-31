@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.7.13
+-- @version 1.7.14
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -382,25 +382,50 @@ local function modelSlug(n)
   return t
 end
 
-local function loadPlan(m)
-  local tried = {modelSlug(m or currentModelName()), fileTag(m)}
-  for _, tag in ipairs(tried) do
-    local text, path = readText("klappenplan_" .. tag .. ".lua")
-    if text and load then
-      local okL, chunk = pcall(load, text, "klappenplan", "t", {})
-      local ok, t = false, nil
-      if okL and chunk then ok, t = pcall(chunk) end
-      if ok and type(t) == "table" and type(t.v) == "table" and #t.v == NPTS then
-        local good = true
-        for i = 1, NPTS do if type(t.v[i]) ~= "number" then good = false end end
-        if good then
-          t.file = path
-          if type(t.elev) ~= "table" or #t.elev ~= NPTS then t.elev = nil end
-          if type(t.flap) ~= "table" or #t.flap ~= NPTS then t.flap = nil end
-          t.best = tonumber(t.best) or 7
-          return t
+-- 1.7.14: mit loadfile lesen (geht am Sender sicher), sonst als Text. Ob load() unter Ethos existiert, ist nicht dokumentiert.
+local PLANWHY = nil   -- warum kein Plan gilt (Anzeige in der Konfiguration), nil = Datei fehlt
+local function planTable(name)
+  if loadfile then
+    for _, d in ipairs(DIRS) do
+      if d ~= "" then
+        local okL, chunk = pcall(loadfile, d .. name, "t", {})
+        if okL and chunk then
+          local ok, t = pcall(chunk)
+          if ok and type(t) == "table" then return t, d .. name end
+          PLANWHY = "nicht lesbar"
         end
       end
+    end
+  end
+  local text, path = readText(name)
+  if not text then return nil end
+  PLANWHY = "nicht lesbar"
+  if load then
+    local okL, chunk = pcall(load, text, "klappenplan", "t", {})
+    if okL and chunk then
+      local ok, t = pcall(chunk)
+      if ok and type(t) == "table" then return t, path end
+    end
+  end
+  return nil
+end
+local function loadPlan(m)
+  PLANWHY = nil
+  local tried = {modelSlug(m or currentModelName()), fileTag(m)}
+  for _, tag in ipairs(tried) do
+    local t, path = planTable("klappenplan_" .. tag .. ".lua")
+    if t then
+      local good = type(t.v) == "table" and #t.v == NPTS
+      for i = 1, good and NPTS or 0 do if type(t.v[i]) ~= "number" then good = false end end
+      if good then
+        PLANWHY = nil
+        t.file = path
+        if type(t.elev) ~= "table" or #t.elev ~= NPTS then t.elev = nil end
+        if type(t.flap) ~= "table" or #t.flap ~= NPTS then t.flap = nil end
+        t.best = tonumber(t.best) or 7
+        return t
+      end
+      PLANWHY = "hat nicht 13 Fahrten"
     end
   end
   return nil
@@ -1298,7 +1323,7 @@ local function configure(w)
     addCh(w, "  Fahrten aus", "usePlan", {{"Klappenplan", 0}, {"Konfiguration", 1}})
     if (w.usePlan or 0) == 0 then addCh(w, "  Plan-Zeile 1 liegt bei", "dir", {{"Geber -100 %", 0}, {"Geber +100 %", 1}}) end
   else
-    line("  Klappenplan", "keiner (klappenplan_" .. modelSlug(currentModelName()) .. ".lua aus dem Plane-Analyzer)")
+    line("  Klappenplan", "klappenplan_" .. modelSlug(currentModelName()) .. ".lua " .. (PLANWHY or "fehlt"))
   end
   addNum(w, "Stuetzpunkte: Abstand mind. km/h", "gapV", 1, 30)
   if s then

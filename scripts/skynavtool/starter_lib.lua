@@ -250,12 +250,12 @@ end
 local LIBS = {lcd = true, math = true, string = true, table = true, os = true, io = true, utf8 = true,
   model = true, form = true, coroutine = true, bit32 = true, debug = true}
 -- Dateizugriffe der Kerne: fehlende Dateien werden von mehreren Widgets alle paar Sekunden unter mehreren Pfaden
--- probiert. Der Stellvertreter merkt sich fehlende Dateien 5 min lang (kein erneutes io.open).
+-- probiert. Der Stellvertreter merkt sich fehlende Dateien 55 s lang (kein erneutes io.open).
 local MISS = MM_STARTER.ioMiss or {}
 MM_STARTER.ioMiss = MISS
 local function missing(key)
   local t = MISS[key]
-  return t and now() >= t and now() - t < 300
+  return t and now() >= t and now() - t < 55
 end
 local function ioOpen(p, mode)
   mode = mode or "r"
