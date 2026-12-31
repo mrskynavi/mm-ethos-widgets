@@ -1,5 +1,5 @@
 -- @widget  Polarflug
--- @version 2.0.12
+-- @version 2.0.13
 -- Polarflug fuer Ethos -- Vollbild-Widget, hilft beim Erfliegen der Polare.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua

@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.7.14
+-- @version 1.7.15
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -1242,7 +1242,8 @@ end
 
 local function paint(w)
   local Wd, Hd = lcd.getWindowSize()
-  w.memKB = collectgarbage("count")
+  local okM, mem = pcall(collectgarbage, "count")   -- fehlt im Simulator der App
+  w.memKB = okM and mem or 0
   colors()
   lcd.color(C.BG); lcd.drawFilledRectangle(0, 0, Wd, Hd)
   if not S then step(w, os.clock()) end

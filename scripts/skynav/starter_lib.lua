@@ -77,8 +77,9 @@ local function base()
 end
 
 local function now() return os.clock() end
-local function kb() return collectgarbage("count") end
-local function clean() collectgarbage("collect"); collectgarbage("collect") end
+-- collectgarbage immer in pcall: der Widget-Simulator der App (fengari) kennt es nicht und wirft einen Fehler
+local function kb() local ok, v = pcall(collectgarbage, "count"); return ok and tonumber(v) or 0 end
+local function clean() pcall(collectgarbage, "collect"); pcall(collectgarbage, "collect") end
 local function gcPause()
   if not pcall(collectgarbage, "incremental", 120, 200) then pcall(collectgarbage, "setpause", 120) end
 end
@@ -326,6 +327,7 @@ end
 local function loadCore()
   if L.core ~= nil then return L.core end
   L.core = false
+  L.err = "Laden abgebrochen"   -- nie "nil" anzeigen
   clean()
   local ok, e = pcall(function()
     local why = {}
@@ -358,7 +360,7 @@ local function loadCore()
     if base() then writeAll(base() .. "starter.txt", L.err .. "\n") end
     return false
   end
-  L.core = true
+  L.core, L.err = true, nil
   return true
 end
 

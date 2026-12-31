@@ -1,12 +1,12 @@
 -- @widget  Sollfahrt
--- @version 2.0.12
+-- @version 2.0.13
 -- STARTER, erzeugt von tools/starter.py -- nicht von Hand aendern. Der Code des Widgets steht in core.lua.
 -- Ethos laedt beim Start jedes main.lua, auch von Widgets, die auf keinem Bildschirm liegen. Dieser Starter
 -- registriert nur und laedt core.lua erst, wenn das Widget angelegt wird (oder eine Quelle es braucht).
 -- core.lua wird einmal zu core.luac uebersetzt (Kennung in core_ver.lua), so wie Ethos main.lua uebersetzt.
 -- Gemeinsamer Code in starter_lib.lua. Ausserdem: Einstellungen pro Modell zusaetzlich in einst_<Modell>.lua (zurueckholen, wenn sie leer sind),
 -- Ladefehler in starter.txt.
-local DIR, BUILD, LIBV = "sollfahrt", "413becbac9d6s", "f1756dc7"
+local DIR, BUILD, LIBV = "sollfahrt", "11a8634ad69cs", "5d3a8d66"
 local ICON
 local function lib()
   local g = "MM_STARTER_LIB_" .. LIBV

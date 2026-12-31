@@ -1,12 +1,12 @@
 -- @widget  Klappentrimm
--- @version 1.7.14
+-- @version 1.7.15
 -- STARTER, erzeugt von tools/starter.py -- nicht von Hand aendern. Der Code des Widgets steht in core.lua.
 -- Ethos laedt beim Start jedes main.lua, auch von Widgets, die auf keinem Bildschirm liegen. Dieser Starter
 -- registriert nur und laedt core.lua erst, wenn das Widget angelegt wird (oder eine Quelle es braucht).
 -- core.lua wird einmal zu core.luac uebersetzt (Kennung in core_ver.lua), so wie Ethos main.lua uebersetzt.
 -- Gemeinsamer Code in starter_lib.lua. Ausserdem: Einstellungen pro Modell zusaetzlich in einst_<Modell>.lua (zurueckholen, wenn sie leer sind),
 -- Ladefehler in starter.txt.
-local DIR, BUILD, LIBV = "klappentrimm", "adf0a68b6684s", "f1756dc7"
+local DIR, BUILD, LIBV = "klappentrimm", "c92c51474165s", "5d3a8d66"
 local ICON
 local function lib()
   local g = "MM_STARTER_LIB_" .. LIBV
