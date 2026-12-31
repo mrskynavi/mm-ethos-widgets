@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.7
+-- @version 1.7.1
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -1190,6 +1190,7 @@ end
 
 local function paint(w)
   local Wd, Hd = lcd.getWindowSize()
+  w.memKB = collectgarbage("count")
   colors()
   lcd.color(C.BG); lcd.drawFilledRectangle(0, 0, Wd, Hd)
   if not S then step(w, os.clock()) end
@@ -1197,7 +1198,7 @@ local function paint(w)
   local hh = fh(FONT_S) + 6
   lcd.color(C.HEAD); lcd.drawFilledRectangle(0, 0, Wd, hh)
   txt(6, 3, "TEST", FONT_S, C.YE)
-  txt(70, 3, "KLAPPENTRIMM  " .. tostring(s.model or ""), FONT_S, C.CY)
+  txt(70, 3, string.format("KLAPPENTRIMM  %s  Lua %.0f KB", tostring(s.model or ""), w.memKB or 0), FONT_S, C.CY)
   local right = s.flying and string.format("Punkt %d / %d", s.lockI or s.near or 0, #s.P) or "AM BODEN"
   local hc = hCurve(w)
   if not hc then right = "KURVE H FEHLT" end
@@ -1368,6 +1369,9 @@ end
 
 local function srcWakeup(source)
   local now = os.clock()
+  -- Ethos ruft Quellen in jedem Durchlauf auf: hoechstens 20x pro Sekunde rechnen (1.7.1, weniger Speicher-Muell)
+  if SRC.runT and now - SRC.runT < 0.05 and now >= SRC.runT then return end
+  SRC.runT = now
   local Q = srcState(now)
   Q.activeT = (Q.cfg.say or 1) == 1 and now or nil
   local sl = validSource(Q.cfg.sl) or (LASTW and LASTW.sl)
@@ -1420,22 +1424,56 @@ local function srcWrite(source)
   storage.write("say", SRC.cfg.say or 1)
 end
 
+-- 1.7.1 Speicher-Protokoll (Christoph 31.12.: "Lua has used too much RAM" 2 s nach dem Anzeigen). Schreibt
+-- scripts/klappentrimm/speicher.txt: Lua-Speicher (KB) vor/nach jedem Aufruf, jede Sekunde und sofort bei einem
+-- Sprung > 30 KB; die letzten Zeilen zeigen nach dem Abbruch, welcher Aufruf wie viel brauchte.
+local MEM = {lines = {}, flushT = -99, peak = 0, n = {}, rateT = 0}
+local function memFlush(now)
+  MEM.flushT = now
+  local t = {string.format("# Klappentrimm Speicher-Protokoll, Spitze %.0f KB", MEM.peak)}
+  for _, l in ipairs(MEM.lines) do t[#t + 1] = l end
+  writeText("speicher.txt", table.concat(t, "\n") .. "\n")
+end
+local function memNote(tag, a, b)
+  local now = os.clock()
+  if b > MEM.peak then MEM.peak = b end
+  MEM.n[tag] = (MEM.n[tag] or 0) + 1
+  local jump = b - a > 30
+  if jump or now - MEM.flushT >= 1 then
+    local rate = {}
+    for k, v in pairs(MEM.n) do rate[#rate + 1] = k .. "=" .. v end
+    MEM.lines[#MEM.lines + 1] = string.format("t=%.1f %s %.0f->%.0f KB%s (Aufrufe %s)", now, tag, a, b,
+      jump and " SPRUNG" or "", table.concat(rate, " "))
+    while #MEM.lines > 25 do table.remove(MEM.lines, 1) end
+    MEM.n = {}
+    memFlush(now)
+  end
+end
+local function memWrap(tag, f)
+  return function(...)
+    local a = collectgarbage("count")
+    local r1, r2 = f(...)
+    memNote(tag, a, collectgarbage("count"))
+    return r1, r2
+  end
+end
+
 local function init()
   -- Speicher: Lua-Muellabfuhr frueher starten (Vorgabe 200 % liess den Speicher bis aufs Doppelte wachsen, Ethos beendete Lua)
   if not pcall(collectgarbage, "incremental", 120, 200) then pcall(collectgarbage, "setpause", 120) end
   system.registerWidget({
     key = "kltrim1",
     name = "Klappentrimm",
-    create = create,
-    paint = paint,
-    wakeup = wakeup,
-    configure = configure,
+    create = memWrap("create", create),
+    paint = memWrap("paint", paint),
+    wakeup = memWrap("wakeup", wakeup),
+    configure = memWrap("konfig", configure),
     event = event,
     read = read,
     write = write,
   })
   if system.registerSource then
-    system.registerSource({key = "KTsoll", name = "Soll-Fahrt", init = srcInit, wakeup = srcWakeup,
+    system.registerSource({key = "KTsoll", name = "Soll-Fahrt", init = srcInit, wakeup = memWrap("quelle", srcWakeup),
       configure = srcConfigure, read = srcRead, write = srcWrite})
   end
 end
