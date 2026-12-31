@@ -1,29 +1,46 @@
 -- @widget  Sollfahrt
--- @version 2.0.2
+-- @version 2.0.3
 -- STARTER, erzeugt von tools/starter.py -- nicht von Hand aendern. Der Code des Widgets steht in core.lua.
 -- Ethos laedt beim Start jedes main.lua, auch von Widgets, die auf keinem Bildschirm liegen. Dieser Starter
 -- registriert nur und laedt core.lua erst, wenn das Widget angelegt wird (oder eine Quelle es braucht).
 -- core.lua wird einmal zu core.luac uebersetzt (Kennung in core.ver), so wie Ethos main.lua uebersetzt.
-local DIR, BUILD = "sollfahrt", "a904b767528e"
+local DIR, BUILD = "sollfahrt", "87563819df8d"
 local L = {w = {}, s = {}}  -- core: nil = nicht geladen, true = geladen, false = Fehler (L.err)
 
+-- Ethos: io.open kann bei fehlender Datei einen Fehler werfen, darum alles in pcall (wie in den Widgets)
+local function open(p, mode)
+  local ok, h = pcall(io.open, p, mode)
+  if ok then return h end
+end
+local function readAll(p)
+  local h = open(p, "r"); if not h then return nil end
+  local ok, t = pcall(h.read, h, "*a")
+  pcall(h.close, h)
+  if ok and type(t) == "string" then return t end
+end
 local function path(f)
   for _, p in ipairs({"/scripts/" .. DIR .. "/" .. f, "scripts/" .. DIR .. "/" .. f, f}) do
-    local h = io.open(p, "r")
-    if h then h:close(); return p end
+    local h = open(p, "r")
+    if h then pcall(h.close, h); return p end
   end
 end
 
 local function verOk()
   local p = path("core.ver"); if not p then return false end
-  local h = io.open(p, "r"); if not h then return false end
-  local v = h:read(); h:close()
-  return v == BUILD
+  local v = readAll(p)
+  return v ~= nil and v:match("^%s*(.-)%s*$") == BUILD
 end
 
 local function sim()
   local ok, v = pcall(system.getVersion)
   return ok and type(v) == "table" and v.simulation
+end
+
+local function note(t)
+  -- letzte Meldung des Starters in starter.txt (zum Nachschauen am Sender)
+  local p = path("core.lua"); if not p then return end
+  local h = open((p:gsub("core%.lua$", "starter.txt")), "w")
+  if h then pcall(h.write, h, tostring(t)); pcall(h.close, h) end
 end
 
 -- core.lua -> core.luac (nur wenn core.ver nicht zu diesem Starter passt)
@@ -34,45 +51,76 @@ local function compile()
   local ok, bin = pcall(string.dump, chunk)
   chunk = nil
   if ok and type(bin) == "string" then
-    local out = io.open(src .. "c", "wb") or io.open(src .. "c", "w")
+    local out = open(src .. "c", "wb") or open(src .. "c", "w")
     if out then
-      out:write(bin); out:close()
-      local vf = io.open((src:gsub("core%.lua$", "core.ver")), "w")
-      if vf then vf:write(BUILD); vf:close() end
+      local okW = pcall(out.write, out, bin); pcall(out.close, out)
+      local vf = okW and open((src:gsub("core%.lua$", "core.ver")), "w")
+      if vf then pcall(vf.write, vf, BUILD); pcall(vf.close, vf) end
     end
   end
   bin = nil
   collectgarbage("collect")
 end
 
+-- Registrierung des Kerns abfangen: seine Funktionen kommen in L.w / L.s
+local FAKE = {
+  registerWidget = function(t) L.w = t end,
+  registerSystemTool = function(t) L.w = t end,
+  registerSource = function(t) L.s[t.key or t.name or "?"] = t end,
+  registerSensor = function() end,
+}
+
+local function run(chunk)
+  local M = chunk()
+  if type(M) == "table" and M.init then M.init() end
+  if not next(L.w) then error("Kern hat sich nicht registriert") end
+end
+
+local function tryLoad(p, mode)
+  -- Weg 1: Felder von system kurz ersetzen (geht, wenn system eine normale Tabelle ist)
+  local keep, hooked = {}, pcall(function()
+    for k, f in pairs(FAKE) do keep[k] = system[k]; system[k] = f end
+  end)
+  hooked = hooked and system.registerWidget == FAKE.registerWidget
+  if hooked then
+    local chunk, err = loadfile(p, mode)
+    local ok, e = false, err
+    if chunk then ok, e = pcall(run, chunk) end
+    pcall(function() for k, f in pairs(keep) do system[k] = f end end)
+    return ok, e
+  end
+  pcall(function() for k, f in pairs(keep) do system[k] = f end end)
+  -- Weg 2: system ist schreibgeschuetzt -> Kern mit eigener Umgebung laden, nur system ist ein Stellvertreter
+  local env = setmetatable({system = setmetatable(FAKE, {__index = system})}, {__index = _G, __newindex = _G})
+  local chunk, err = loadfile(p, mode, env)
+  if not chunk then return false, err end
+  return pcall(run, chunk)
+end
+
 local function loadCore()
   if L.core ~= nil then return L.core end
   L.core = false
-  local chunk, err
-  local bp = verOk() and path("core.luac")
-  if bp then chunk = loadfile(bp, "b"); L.mode = "luac" end
-  if not chunk then
-    local p = path("core.lua")
-    if not p then L.err = DIR .. "/core.lua fehlt"; return false end
-    chunk, err = loadfile(p, "t"); L.mode = "lua"
-    if not chunk then L.err = tostring(err); return false end
-  end
-  -- Registrierung des Kerns abfangen: seine Funktionen kommen in L.w / L.s
-  local sys, keep = system, {}
-  local names = {"registerWidget", "registerSystemTool", "registerSource", "registerSensor"}
-  for _, k in ipairs(names) do keep[k] = sys[k] end
-  sys.registerWidget = function(t) L.w = t end
-  sys.registerSystemTool = function(t) L.w = t end
-  sys.registerSource = function(t) L.s[t.key or t.name or "?"] = t end
-  sys.registerSensor = function() end
   local ok, e = pcall(function()
-    local M = chunk()
-    if type(M) == "table" and M.init then M.init() end
+    local why = {}
+    if verOk() then
+      local bp = path("core.luac")
+      if bp then
+        local okB, eB = tryLoad(bp, "b")
+        if okB then L.mode = "luac"; return true end
+        why[#why + 1] = "luac: " .. tostring(eB)
+        L.w, L.s = {}, {}
+      end
+    end
+    local p = path("core.lua")
+    if not p then error(DIR .. "/core.lua fehlt " .. table.concat(why, "; ")) end
+    local okT, eT = tryLoad(p, "t")
+    if not okT then error(tostring(eT) .. (#why > 0 and (" / " .. table.concat(why, "; ")) or "")) end
+    L.mode = "lua"
+    if #why > 0 then note(table.concat(why, "; ")) end
+    return true
   end)
-  for _, k in ipairs(names) do sys[k] = keep[k] end
-  chunk = nil
   collectgarbage("collect")
-  if not ok then L.err = tostring(e); return false end
+  if not ok then L.err = tostring(e); pcall(note, "Fehler: " .. L.err); return false end
   L.core = true
   return true
 end

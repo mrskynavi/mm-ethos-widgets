@@ -1,5 +1,5 @@
 -- @widget  TEK-Kalibrierung
--- @version 2.0.1
+-- @version 2.0.2
 -- TEK-Kalibrierung fuer Ethos -- Vollbild-Widget fuer den SM GPS-Logger 3 (Airspeed ueber die TEK-Duese).
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua

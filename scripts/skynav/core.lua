@@ -1,5 +1,5 @@
 -- @widget  SkyNavigator
--- @version 2.0.2
+-- @version 2.0.3
 -- SkyNavigator: GPS-Triangle-Navigation fuer Ethos -- Vollbild-Widget mit Tonausgabe.
 local BAL = {}
 BAL.MM = (function()
@@ -468,7 +468,7 @@ end)()
 -- scripts/skynav/fluege/ (1 Hz, I-Record SUS, LTSK, C-Records, E-Records PEV/STA/TPC/FIN/STP,
 -- G-Record). Die App holt sie beim naechsten Sync ins Archiv und wertet sie aus.
 
-local VERSION = "2.0.2"
+local VERSION = "2.0.3"
 local KMH = 3.6
 local G = 9.81
 local STORE_VER = 1
