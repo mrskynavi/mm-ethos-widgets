@@ -1,5 +1,5 @@
 -- @widget  SkyNav Aufgabe
--- @version 1.1.5
+-- @version 1.1.6
 -- Systemtool "SkyNav Aufgabe" (SYS -> Werkzeuge): Aufgaben fuer das Widget SkyNavigator am Sender erfassen,
 -- ohne PC. Der MM Flight Analyzer (Tab SkyNavigator, auch die Web-App) liest den QR-Code der Aufgabe und zeigt sie als
 -- Buchstaben-Code; hier wird er abgetippt. Vor jedem Durchgang stellst Du hier das Startfenster ein.
@@ -17,7 +17,7 @@
 -- Dateien: liest scripts/skynav/aufgaben.lua (von der App) und schreibt scripts/skynav/feld.lua (Aufgaben vom Sender,
 -- aktive Aufgabe, Startfenster in Senderzeit). Das Widget SkyNavigator liest beide.
 
-local VERSION = "1.1.5"
+local VERSION = "1.1.6"
 local FELD_PATHS = {"/scripts/skynav/feld.lua", "SCRIPTS:/skynav/feld.lua"}
 local TASK_PATHS = {"/scripts/skynav/aufgaben.lua", "SCRIPTS:/skynav/aufgaben.lua"}
 local CLASSES = {

@@ -13,9 +13,26 @@ local function open(p, mode)
 end
 local function readAll(p)
   local h = open(p, "r"); if not h then return nil end
-  local ok, t = pcall(h.read, h, "*a")
+  -- Ethos kennt evtl. nicht jedes Leseformat: "*a", "a", sonst zeilenweise
+  local t
+  for _, f in ipairs({"*a", "a"}) do
+    local ok, r = pcall(h.read, h, f)
+    if ok and type(r) == "string" and #r > 0 then t = r; break end
+  end
+  if not t then
+    local out = {}
+    for _, f in ipairs({"l", "*l"}) do
+      for _ = 1, 500 do
+        local ok, r = pcall(h.read, h, f)
+        if not (ok and type(r) == "string") then break end
+        out[#out + 1] = r
+      end
+      if #out > 0 then break end
+    end
+    if #out > 0 then t = table.concat(out, "\n") end
+  end
   pcall(h.close, h)
-  if ok and type(t) == "string" then return t end
+  return t
 end
 local function writeAll(p, t)
   local h = open(p, "w"); if not h then return false end
@@ -63,9 +80,11 @@ local function log(s)
 end
 
 local function verOk()
-  local p = path("core.ver"); if not p then return false end
+  local p = path("core.ver"); if not p then L.verWhy = "core.ver fehlt"; return false end
   local v = readAll(p)
-  return v ~= nil and v:match("^%s*(.-)%s*$") == BUILD
+  local okV = v ~= nil and v:match("^%s*(.-)%s*$") == BUILD
+  if not okV then L.verWhy = "core.ver passt nicht (" .. tostring(v and #v) .. " Zeichen)" end
+  return okV
 end
 
 local function sim()
@@ -222,7 +241,7 @@ local LIBS = {lcd = true, math = true, string = true, table = true, os = true, i
   model = true, form = true, coroutine = true, bit32 = true, debug = true}
 -- Dateizugriffe der Kerne (Verdacht 31.12.: jedes io.open kostet am Sender viel Lua-Speicher, fehlende Dateien
 -- werden von mehreren Widgets alle paar Sekunden unter mehreren Pfaden probiert). Der Stellvertreter merkt sich
--- fehlende Dateien 60 s lang (kein erneutes io.open) und haelt jedes Oeffnen fest, das mehr als 20 KB kostet.
+-- fehlende Dateien 5 min lang (kein erneutes io.open) und haelt jedes Oeffnen fest, das mehr als 20 KB kostet.
 local MISS = MM_STARTER.ioMiss or {}
 MM_STARTER.ioMiss = MISS
 local function jump(what, a, b)
@@ -230,7 +249,7 @@ local function jump(what, a, b)
 end
 local function missing(key)
   local t = MISS[key]
-  return t and now() >= t and now() - t < 60
+  return t and now() >= t and now() - t < 300
 end
 local function ioOpen(p, mode)
   mode = mode or "r"
@@ -295,8 +314,11 @@ local function loadCore()
   local before = live()
   local ok, e = pcall(function()
     local why = {}
-    if verOk() and not path("debug.txt") then
+    if not verOk() then why[#why + 1] = tostring(L.verWhy)
+    elseif path("debug.txt") then why[#why + 1] = "debug.txt"
+    else
       local bp = path("core.luac")
+      if not bp then why[#why + 1] = "core.luac fehlt" end
       if bp then
         local okB, eB = tryLoad(bp, "b")
         if okB then L.mode = "luac"; return true end
@@ -363,7 +385,14 @@ local function W(name)
       if t > L.nextM then
         L.nextM = L.nextM < 60 and 60 or L.nextM + 60
         local raw = kb()
-        log(string.format("laufend %.0f s: roh %.0f KB, lebend %.0f KB", t, raw, live()))
+        -- Eintraege zaehlen: Registry (Ethos legt dort Verweise ab), _G
+        local function count(t)
+          local n = 0
+          if type(t) == "table" then pcall(function() for _ in pairs(t) do n = n + 1 end end) end
+          return n
+        end
+        local reg = (debug and debug.getregistry) and count(debug.getregistry()) or -1
+        log(string.format("laufend %.0f s: roh %.0f KB, lebend %.0f KB, Registry %d, _G %d", t, raw, live(), reg, count(_G)))
       end
     end
     return f(w, ...)

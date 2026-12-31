@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.7.8
+-- @version 1.7.9
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -502,11 +502,23 @@ local function memJump(tag, a, b)
     if type(l) == "table" and l.core ~= nil and type(d) == "string" then cores[#cores + 1] = d .. "=" .. tostring(l.core) end
   end
   table.sort(cores)
-  MEM.jumps[#MEM.jumps + 1] = string.format("t=%.1f %s %.0f->%.0f KB (+%.0f) Kerne: %s", os.clock(), tag, a, b, b - a,
-    table.concat(cores, " "))
+  local reg = -1
+  if debug and debug.getregistry then
+    pcall(function() reg = 0; for _ in pairs(debug.getregistry()) do reg = reg + 1 end end)
+  end
+  MEM.jumps[#MEM.jumps + 1] = string.format("t=%.1f %s %.0f->%.0f KB (+%.0f) Registry %d Kerne: %s", os.clock(), tag, a, b,
+    b - a, reg, table.concat(cores, " "))
   while #MEM.jumps > 40 do table.remove(MEM.jumps, 1) end
   if b > MEM.peak then MEM.peak = b end
   memFlush(os.clock())
+end
+-- 1.7.7/1.7.9: jeden Abschnitt einzeln messen (Christoph 31.12.: +321 KB in einem wakeup, ohne Bedienung)
+local function part(tag, f, ...)
+  local a = collectgarbage("count")
+  local r = f(...)
+  local d = collectgarbage("count") - a
+  if d > 20 then memJump("wakeup/" .. tag, a, a + d) end
+  return r
 end
 local SRC = {cfg = {say = 1}}   -- Quelle "Soll-Fahrt" (laeuft auch ohne Widget auf dem Bildschirm)
 local LASTW = nil                -- zuletzt benutzte Widget-Konfiguration (fuer die Quelle)
@@ -796,7 +808,12 @@ local function step(w, now)
   local dt = s.lastT and clamp(now - s.lastT, 0, 1) or 0
   s.lastT = now
 
-  s.x, s.stick, s.trim, s.ias = pct(w.sl), pct(w.st), pct(trimSrc(w, now)), readIas(w)
+  -- 1.7.9: Quellen einzeln gemessen (Christoph 31.12.: Sprünge in step verdoppeln sich -> wachsende Tabelle)
+  s.x = part("step/geber", pct, w.sl)
+  s.stick = part("step/knueppel", pct, w.st)
+  local trS = part("step/trimmquelle", trimSrc, w, now)
+  s.trim = part("step/trimmwert", pct, trS)
+  s.ias = part("step/fahrt", readIas, w)
   s.hasAir = s.ias ~= nil
 
   -- am Boden / im Flug
@@ -927,14 +944,6 @@ local function create()
   return w
 end
 
--- 1.7.7: jeden Abschnitt einzeln messen (Christoph 31.12.: +321 KB in einem wakeup, ohne Bedienung)
-local function part(tag, f, ...)
-  local a = collectgarbage("count")
-  local r = f(...)
-  local d = collectgarbage("count") - a
-  if d > 20 then memJump("wakeup/" .. tag, a, a + d) end
-  return r
-end
 
 local function wakeup(w)
   LASTW = w
