@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.7.10
+-- @version 1.7.11
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -723,14 +723,35 @@ local function autoTrim()
   end
   return trimSource(1)
 end
+-- 1.7.11: Am Sender (Ethos 1.6.8) waechst mit dem Lesen der Trimmung eine Liste, die nie frei wird (Protokoll 31.12.:
+-- Spruenge +40/80/160/320 KB nur in step/trimmwert). Darum die Quelle einmal holen und behalten, Name, Kategorie und
+-- Maximum nicht jedes Mal abfragen und den Wert nur so oft lesen wie noetig.
 local function trimSrc(w, now)
   local m = w.trimM or 0
-  if m == 9 then return w.tr end
-  if not w.trS or w.trM ~= m or now - (w.trT or -99) > 10 then
-    w.trT, w.trM = now, m
-    w.trS = (m == 0) and autoTrim() or trimSource(m - 1)
+  local md = S and S.model
+  if w.trM ~= m or w.trModel ~= md or (m == 9 and w.trSel ~= w.tr) or (not w.trS and now - (w.trT or -99) > 10) then
+    w.trT, w.trM, w.trModel, w.trSel, w.trRead, w.trVal, w.trMax = now, m, md, w.tr, nil, nil, nil
+    if m == 9 then w.trS = w.tr elseif m == 0 then w.trS = autoTrim() else w.trS = trimSource(m - 1) end
+    if w.trS and not isSet(w.trS) then w.trS = nil end
+    if w.trS then w.trMax = part("step/trimm-maximum", srcCall, w.trS, "maximum") end
   end
   return w.trS
+end
+-- Messen (im Flug, am Punkt, Knueppel neutral) 4x/s, sonst alle 2 s fuer die Anzeige
+local function trimValue(w, now, s)
+  local src = trimSrc(w, now)
+  if not src then return nil end
+  local measuring = s.flying and s.lockI and (s.stick == nil or math.abs(s.stick) <= 5)
+  if w.trRead and now >= w.trRead and now - w.trRead < (measuring and 0.25 or 2) then return w.trVal end
+  w.trRead = now
+  local v = part("step/trimm-wert", srcCall, src, "value")
+  if type(v) ~= "number" then w.trVal = nil; return nil end
+  local mx = w.trMax
+  if type(mx) == "number" and mx > 0 then
+    if mx > 150 then v = v / mx * 100 end
+  elseif math.abs(v) > 101 then v = v / 10.24 end
+  w.trVal = v
+  return v
 end
 
 -- ---------------------------------------------------------------- Messung (jedes wakeup)
@@ -811,8 +832,7 @@ local function step(w, now)
   -- 1.7.9: Quellen einzeln gemessen (Christoph 31.12.: Sprünge in step verdoppeln sich -> wachsende Tabelle)
   s.x = part("step/geber", pct, w.sl)
   s.stick = part("step/knueppel", pct, w.st)
-  local trS = part("step/trimmquelle", trimSrc, w, now)
-  s.trim = part("step/trimmwert", pct, trS)
+  s.trim = trimValue(w, now, s)
   s.ias = part("step/fahrt", readIas, w)
   s.hasAir = s.ias ~= nil
 

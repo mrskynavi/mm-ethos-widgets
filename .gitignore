@@ -5,3 +5,5 @@ scripts/*/speicher_start*.txt
 scripts/*/speicher_vorher.txt
 scripts/*/einst_*.txt
 __pycache__/
+scripts/*/core_ver.lua
+scripts/*/einst_*.lua

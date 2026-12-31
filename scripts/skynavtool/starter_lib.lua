@@ -11,34 +11,55 @@ local function open(p, mode)
   local ok, h = pcall(io.open, p, mode)
   if ok then return h end
 end
+-- Ganze Datei lesen. Am Sender lieferte read bei core.ver nichts (Protokoll 31.12.), der Grund ist unklar.
+-- Darum mehrere Formate, jedes mit frisch geoeffneter Datei; welches klappt, steht im Protokoll (readFmt).
+local function chunks(h, arg)
+  local out = {}
+  for _ = 1, 20000 do
+    local r = h:read(arg)
+    if type(r) ~= "string" or #r == 0 and arg ~= "l" then break end
+    out[#out + 1] = r
+  end
+  if #out == 0 then return nil end
+  return table.concat(out, arg == "l" and "\n" or "")
+end
+local READERS = {
+  {"*a", function(h) return h:read("*a") end},
+  {"a", function(h) return h:read("a") end},
+  {"512", function(h) return chunks(h, 512) end},
+  {"l", function(h) return chunks(h, "l") end},
+}
 local function readAll(p)
-  local h = open(p, "r"); if not h then return nil end
-  -- Ethos kennt evtl. nicht jedes Leseformat: "*a", "a", sonst zeilenweise
-  local t
-  for _, f in ipairs({"*a", "a"}) do
-    local ok, r = pcall(h.read, h, f)
-    if ok and type(r) == "string" and #r > 0 then t = r; break end
-  end
-  if not t then
-    local out = {}
-    for _, f in ipairs({"l", "*l"}) do
-      for _ = 1, 500 do
-        local ok, r = pcall(h.read, h, f)
-        if not (ok and type(r) == "string") then break end
-        out[#out + 1] = r
+  local why
+  local first = MM_STARTER.readFmt
+  for i = 0, #READERS do
+    local r = READERS[i == 0 and (first or 1) or i]
+    if i == 0 or r ~= READERS[first or 1] then
+      local h = open(p, "r"); if not h then return nil, "nicht zu oeffnen" end
+      local ok, t = pcall(r[2], h)
+      pcall(h.close, h)
+      if ok and type(t) == "string" and #t > 0 then
+        MM_STARTER.readFmt = MM_STARTER.readFmt or (i == 0 and (first or 1) or i)
+        return t
       end
-      if #out > 0 then break end
+      why = (why and why .. ", " or "") .. r[1] .. "=" .. (ok and type(t) or tostring(t))
     end
-    if #out > 0 then t = table.concat(out, "\n") end
   end
-  pcall(h.close, h)
-  return t
+  return nil, why
 end
 local function writeAll(p, t)
   local h = open(p, "w"); if not h then return false end
   local ok = pcall(h.write, h, t)
   pcall(h.close, h)
   return ok
+end
+-- Eigene Dateien als Lua-Text (return "..."): loadfile funktioniert am Sender sicher, read vielleicht nicht
+local function writeLua(p, t) return writeAll(p, "return " .. string.format("%q", t) .. "\n") end
+local function readLua(p)
+  local ok, f = pcall(loadfile, p, "t", {})
+  if not (ok and f) then return nil end
+  local okR, t = pcall(f)
+  if okR and type(t) == "string" then return t end
 end
 local function path(f)
   for _, p in ipairs({"/scripts/" .. DIR .. "/" .. f, "scripts/" .. DIR .. "/" .. f, f}) do
@@ -72,19 +93,23 @@ local function log(s)
     if kt then
       MM_STARTER.logPath = kt .. "speicher_start.txt"
       -- Protokoll des letzten Laufs (z. B. mit Absturz) nicht ueberschreiben, sondern aufheben
-      local old = readAll(MM_STARTER.logPath)
-      if old and #old > 0 then writeAll(kt .. "speicher_start_vorher.txt", old) end
+      local prev = kt .. "speicher_start_vorher.txt"
+      if os.remove then pcall(os.remove, prev) end
+      local okR, r = pcall(function() return os.rename(MM_STARTER.logPath, prev) end)
+      if not (okR and r) then
+        local old = readAll(MM_STARTER.logPath)
+        if old then writeAll(prev, old) end
+      end
     end
   end
   if MM_STARTER.logPath then writeAll(MM_STARTER.logPath, table.concat(LOG, "\n") .. "\n") end
 end
 
 local function verOk()
-  local p = path("core.ver"); if not p then L.verWhy = "core.ver fehlt"; return false end
-  local v = readAll(p)
-  local okV = v ~= nil and v:match("^%s*(.-)%s*$") == BUILD
-  if not okV then L.verWhy = "core.ver passt nicht (" .. tostring(v and #v) .. " Zeichen)" end
-  return okV
+  local p = path("core_ver.lua"); if not p then L.verWhy = "core_ver.lua fehlt"; return false end
+  local v = readLua(p)
+  if v ~= BUILD then L.verWhy = "core_ver.lua passt nicht (" .. tostring(v) .. ")" end
+  return v == BUILD
 end
 
 local function sim()
@@ -92,7 +117,7 @@ local function sim()
   return ok and type(v) == "table" and v.simulation
 end
 
--- core.lua -> core.luac (nur wenn core.ver nicht zu diesem Starter passt). Ohne Zeilennummern (strip):
+-- core.lua -> core.luac (nur wenn core_ver.lua nicht zu diesem Starter passt). Ohne Zeilennummern (strip):
 -- spart rund ein Viertel Speicher; Fehlermeldungen zeigen dann keine Zeile. Fuer Fehlersuche: Datei
 -- debug.txt in den Ordner legen, dann laedt der Starter core.lua mit Zeilennummern.
 local function compile()
@@ -105,7 +130,7 @@ local function compile()
     local out = open(src .. "c", "wb") or open(src .. "c", "w")
     if out then
       local okW = pcall(out.write, out, bin); pcall(out.close, out)
-      if okW then writeAll((src:gsub("core%.lua$", "core.ver")), BUILD) end
+      if okW then writeLua((src:gsub("core%.lua$", "core_ver.lua")), BUILD) end
     end
   end
   bin = nil
@@ -115,7 +140,7 @@ end
 
 -- Einstellungen sichern ----------------------------------------------------------------------------------
 -- Der Kern liest/schreibt ueber einen Stellvertreter fuer storage. Jedes write wird zusaetzlich in
--- einst_<Modell>[_<Quelle>].txt festgehalten. Liefert ein read nur leere Werte und gibt es die Datei,
+-- einst_<Modell>[_<Quelle>].lua festgehalten. Liefert ein read nur leere Werte und gibt es die Datei,
 -- liest der Kern ein zweites Mal aus der Datei. Kann der Kern nicht laden, schreibt write die Datei-Werte.
 local ST = {}
 local function realStorage() return storage end
@@ -140,7 +165,7 @@ local function slug(s) return (tostring(s or "modell"):gsub("[^%w%-]", "_")) end
 local function backupPath(tag)
   local b = base(); if not b then return nil end
   local ok, m = pcall(model.name)
-  return b .. "einst_" .. slug(ok and m or nil) .. (tag and ("_" .. slug(tag)) or "") .. ".txt"
+  return b .. "einst_" .. slug(ok and m or nil) .. (tag and ("_" .. slug(tag)) or "") .. ".lua"
 end
 local function esc(s) return (s:gsub("[%c\\]", function(c) return string.format("\\%03d", c:byte()) end)) end
 local function unesc(s) return (s:gsub("\\(%d%d%d)", function(d) return string.char(tonumber(d)) end)) end
@@ -184,11 +209,12 @@ local function saveBackup(tag, rec)
   local txt = table.concat(out, "\n") .. "\n"
   ST.last = ST.last or {}
   if ST.last[p] == txt then return end
-  if writeAll(p, txt) then ST.last[p] = txt end
+  if writeLua(p, txt) then ST.last[p] = txt end
 end
 local function loadBackup(tag)
   local p = backupPath(tag); if not p then return nil end
-  local txt = readAll(p); if not txt then return nil end
+  local txt = readLua(p) or readAll((p:gsub("%.lua$", ".txt")))   -- .txt: bis 31.12. (Starter vor 2.0.9)
+  if not txt then return nil end
   local list, byKey = {}, {}
   for line in txt:gmatch("[^\n]+") do
     local k, v = line:match("^(.-)\t(.*)$")
@@ -261,7 +287,24 @@ local function ioOpen(p, mode)
   local ok, h, e = pcall(io.open, p, mode)
   local b = kb()
   if b - a > 20 then jump("io.open " .. key .. " (" .. mode .. (ok and h and ", ok" or ", fehlt") .. ")", a, b) end
-  if ok and h then MISS[key] = nil; return h end
+  if ok and h then
+    MISS[key] = nil
+    if mode ~= "r" then return h end
+    -- "*a" der Kerne ueber readAll (mehrere Formate), alles andere direkt an die Datei
+    local f = {}
+    function f:read(fmt, ...)
+      if fmt == "*a" or fmt == "a" then
+        local t, why = readAll(p)
+        if not t and why and not MM_STARTER.readWhy then MM_STARTER.readWhy = why; log("Lesen geht nicht: " .. key .. " " .. why) end
+        return t or ""
+      end
+      return h:read(fmt or "l", ...)
+    end
+    function f:lines(...) return h:lines(...) end
+    function f:seek(...) return h:seek(...) end
+    function f:close() return h:close() end
+    return f
+  end
   if rd then MISS[key] = now() end
   return nil, ok and e or h
 end
@@ -339,6 +382,9 @@ local function loadCore()
   local after = live()
   if not ok then
     L.err = tostring(e)
+    if L.err:find("expected", 1, true) or L.err:find("near", 1, true) or L.err:find("unfinished", 1, true) then
+      L.err = "core.lua ist beschaedigt, bitte neu kopieren. " .. L.err
+    end
     log(string.format("FEHLER beim Laden: %s (vor %.0f KB)", L.err, before))
     if base() then writeAll(base() .. "starter.txt", L.err .. "\n") end
     return false
@@ -443,6 +489,11 @@ local function boot()
   local raw = kb()
   log(string.format("Start: roh %.0f KB, lebend %.0f KB", raw, live()))
   pcall(compile)
+  if not MM_STARTER.readTested and base() then
+    MM_STARTER.readTested = true
+    local t, why = readAll(base() .. "main.lua")
+    log("Lesetest main.lua: " .. (t and ("Format " .. READERS[MM_STARTER.readFmt][1] .. ", " .. #t .. " Zeichen") or ("geht nicht, " .. tostring(why))))
+  end
 end
 return {L = L, W = W, S = S, I = I, boot = boot, load = loadCore}
 end

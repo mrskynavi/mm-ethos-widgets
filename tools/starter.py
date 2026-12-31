@@ -4,7 +4,7 @@
 Ethos laedt beim Start JEDES scripts/<ordner>/main.lua, auch Widgets, die auf keinem Bildschirm liegen.
 Darum liegt der eigentliche Code in core.lua, und main.lua ist ein kleiner Starter, der:
   * beim Start nur registriert (gleicher Schluessel, Name, Quellen wie der Kern),
-  * core.lua einmal zu core.luac uebersetzt (wie Ethos es mit main.lua macht; Schluessel in core.ver),
+  * core.lua einmal zu core.luac uebersetzt (wie Ethos es mit main.lua macht; Schluessel in core_ver.lua),
   * den Kern erst laedt, wenn Ethos das Widget anlegt (create) oder eine Quelle ihn braucht.
 
 Aufruf (im Repo-Ordner):
