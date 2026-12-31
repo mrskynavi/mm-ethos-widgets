@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.7.2
+-- @version 1.7.3
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -478,10 +478,11 @@ end
 -- ---------------------------------------------------------------- Zustand
 
 local S = nil
-local MEM = {lines = {}, flushT = -99, peak = 0, n = {}, rateT = 0}
+local MEM = {lines = {}, pin = {}, flushT = -99, peak = 0, n = {}, rateT = 0}
 local function memFlush(now)
   MEM.flushT = now
   local t = {string.format("# Klappentrimm Speicher-Protokoll, Spitze %.0f KB", MEM.peak)}
+  for _, l in ipairs(MEM.pin) do t[#t + 1] = l end
   for _, l in ipairs(MEM.lines) do t[#t + 1] = l end
   writeText("speicher.txt", table.concat(t, "\n") .. "\n")
 end
@@ -757,8 +758,8 @@ end
 local function step(w, now)
   if not S or S.model ~= currentModelName() then newState(w) end
   local s = S
-  -- Plan-Datei alle 30 s neu (App kopiert sie beim Sync)
-  if now - (s.planT or 0) > 30 then
+  -- Plan-Datei alle 30 s neu (App kopiert sie beim Sync); 1.7.3 nur am Boden (Lesen kostet ~50 KB auf einmal)
+  if not s.flying and now - (s.planT or 0) > 30 then
     s.planT = now
     local plan = loadPlan(s.model)
     if (plan and plan.file) ~= (s.plan and s.plan.file) or (plan and table.concat(plan.v, "/")) ~= (s.plan and table.concat(s.plan.v, "/")) then
@@ -1216,11 +1217,12 @@ local function paint(w)
   if not hc then right = "KURVE H FEHLT" end
   txt(Wd - 6, 3, right, FONT_S, hc and C.DIM or C.YE, "r")
   if ph then ph[#ph + 1] = collectgarbage("count") end
-  if s.flying or not s.hasAir then w.btns = nil; paintFlight(w, Wd, Hd, hh) else paintGround(w, Wd, Hd, hh) end
+  -- 1.7.3: am Boden immer die Bodenansicht mit Knoepfen, auch ohne Fahrtwert (Logger aus, Test am Tisch)
+  if s.flying then w.btns = nil; paintFlight(w, Wd, Hd, hh) else paintGround(w, Wd, Hd, hh) end
   if ph then
     ph[#ph + 1] = collectgarbage("count")
-    MEM.lines[#MEM.lines + 1] = string.format("Bild %d (%s): Start %.0f, Zustand %+.0f, Kopf %+.0f, Kurve %+.0f, Inhalt %+.0f KB",
-      w.nPaint, (s.flying or not s.hasAir) and "Flug" or "Boden", ph[1], ph[2] - ph[1], ph[3] - ph[2], ph[4] - ph[3], ph[5] - ph[4])
+    MEM.pin[#MEM.pin + 1] = string.format("Bild %d (%s): Start %.0f, Zustand %+.0f, Kopf %+.0f, Kurve %+.0f, Inhalt %+.0f KB",
+      w.nPaint, s.flying and "Flug" or "Boden", ph[1], ph[2] - ph[1], ph[3] - ph[2], ph[4] - ph[3], ph[5] - ph[4])
     memFlush(os.clock())
   end
 end
