@@ -1,5 +1,5 @@
 -- @widget  Sollfahrt
--- @version 2.0.10
+-- @version 2.0.11
 -- Sollfahrt (MacCready Speed-to-Fly) fuer Ethos -- Vollbild-Widget mit Tonausgabe.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua

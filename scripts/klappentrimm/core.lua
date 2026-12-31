@@ -1,5 +1,5 @@
 -- @widget  Klappentrimm
--- @version 1.7.12
+-- @version 1.7.13
 -- Klappentrimm fuer Ethos -- Vollbild-Widget: Hoehenruder-Kompensation einer Woelbklappen-Schar im Testflug erfliegen.
 -- >>> BEGIN shared/active.lua
 -- Shared Module: active.lua
@@ -478,48 +478,6 @@ end
 -- ---------------------------------------------------------------- Zustand
 
 local S = nil
-local MEM = {lines = {}, pin = {}, jumps = {}, flushT = -99, peak = 0, n = {}, rateT = 0}
-local function memFlush(now)
-  MEM.flushT = now
-  if not MEM.kept then
-    -- 1.7.8: Protokoll des letzten Laufs (Absturz) beim Neustart aufheben statt ueberschreiben
-    MEM.kept = true
-    local old = readText("speicher.txt")
-    if old and #old > 0 then writeText("speicher_vorher.txt", old) end
-  end
-  local t = {string.format("# Klappentrimm Speicher-Protokoll, Spitze %.0f KB", MEM.peak)}
-  for _, l in ipairs(MEM.pin) do t[#t + 1] = l end
-  if #MEM.jumps > 0 then t[#t + 1] = "# Spruenge (bleiben stehen):" end
-  for _, l in ipairs(MEM.jumps) do t[#t + 1] = l end
-  t[#t + 1] = "# Verlauf:"
-  for _, l in ipairs(MEM.lines) do t[#t + 1] = l end
-  writeText("speicher.txt", table.concat(t, "\n") .. "\n")
-end
--- Sprung festhalten (1.7.7): Abschnitt, KB, welche Widget-Kerne geladen sind
-local function memJump(tag, a, b)
-  local cores = {}
-  for d, l in pairs(rawget(_G, "MM_STARTER") or {}) do
-    if type(l) == "table" and l.core ~= nil and type(d) == "string" then cores[#cores + 1] = d .. "=" .. tostring(l.core) end
-  end
-  table.sort(cores)
-  local reg = -1
-  if debug and debug.getregistry then
-    pcall(function() reg = 0; for _ in pairs(debug.getregistry()) do reg = reg + 1 end end)
-  end
-  MEM.jumps[#MEM.jumps + 1] = string.format("t=%.1f %s %.0f->%.0f KB (+%.0f) Registry %d Kerne: %s", os.clock(), tag, a, b,
-    b - a, reg, table.concat(cores, " "))
-  while #MEM.jumps > 40 do table.remove(MEM.jumps, 1) end
-  if b > MEM.peak then MEM.peak = b end
-  memFlush(os.clock())
-end
--- 1.7.7/1.7.9: jeden Abschnitt einzeln messen (Christoph 31.12.: +321 KB in einem wakeup, ohne Bedienung)
-local function part(tag, f, ...)
-  local a = collectgarbage("count")
-  local r = f(...)
-  local d = collectgarbage("count") - a
-  if d > 20 then memJump("wakeup/" .. tag, a, a + d) end
-  return r
-end
 local SRC = {cfg = {say = 1}}   -- Quelle "Soll-Fahrt" (laeuft auch ohne Widget auf dem Bildschirm)
 local LASTW = nil                -- zuletzt benutzte Widget-Konfiguration (fuer die Quelle)
 
@@ -731,7 +689,7 @@ local function trimSrc(w, now)
     w.trT, w.trM, w.trModel, w.trSel, w.trRead, w.trVal, w.trMax = now, m, md, w.tr, nil, nil, nil
     if m == 9 then w.trS = w.tr elseif m == 0 then w.trS = autoTrim() else w.trS = trimSource(m - 1) end
     if w.trS and not isSet(w.trS) then w.trS = nil end
-    if w.trS then w.trMax = part("step/trimm-maximum", srcCall, w.trS, "maximum") end
+    if w.trS then w.trMax = srcCall(w.trS, "maximum") end
   end
   return w.trS
 end
@@ -742,7 +700,7 @@ local function trimValue(w, now, s)
   local measuring = s.flying and s.lockI and (s.stick == nil or math.abs(s.stick) <= 5)
   if w.trRead and now >= w.trRead and now - w.trRead < (measuring and 0.25 or 2) then return w.trVal end
   w.trRead = now
-  local v = part("step/trimm-wert", srcCall, src, "value")
+  local v = srcCall(src, "value")
   if type(v) ~= "number" then w.trVal = nil; return nil end
   local mx = w.trMax
   if type(mx) == "number" and mx > 0 then
@@ -814,10 +772,7 @@ local function step(w, now)
   -- Plan-Datei jede Minute neu (App kopiert sie beim Sync; 1.7.7 vorher 30 s); 1.7.3 nur am Boden (Lesen kostet ~50 KB auf einmal)
   if not s.flying and now - (s.planT or 0) > 60 then
     s.planT = now
-    local a0 = collectgarbage("count")
     local plan = loadPlan(s.model)
-    local d0 = collectgarbage("count") - a0
-    if d0 > 20 then memJump("wakeup/plan", a0, a0 + d0) end
     if (plan and plan.file) ~= (s.plan and s.plan.file) or (plan and table.concat(plan.v, "/")) ~= (s.plan and table.concat(s.plan.v, "/")) then
       s.plan, s.gridKey = plan, nil
     end
@@ -827,11 +782,10 @@ local function step(w, now)
   local dt = s.lastT and clamp(now - s.lastT, 0, 1) or 0
   s.lastT = now
 
-  -- 1.7.9: Quellen einzeln gemessen (Christoph 31.12.: Sprünge in step verdoppeln sich -> wachsende Tabelle)
-  s.x = part("step/geber", pct, w.sl)
-  s.stick = part("step/knueppel", pct, w.st)
+  s.x = pct(w.sl)
+  s.stick = pct(w.st)
   s.trim = trimValue(w, now, s)
-  s.ias = part("step/fahrt", readIas, w)
+  s.ias = readIas(w)
   s.hasAir = s.ias ~= nil
 
   -- am Boden / im Flug
@@ -972,14 +926,14 @@ local function wakeup(w)
   local findIv = w.found and 30 or ((now - w.t0 < 60) and 10 or 60)
   if (w.dev or 1) == 1 and (not w.found or now - (w.findT or -99) > findIv) then
     w.findT = now
-    w.found = part("findAir", findAir)
+    w.found = findAir()
   end
   -- Korrekturdatei aendert sich nur nach einer Kalibrierung: alle 2 Minuten (vorher 30 s)
   if not w.korrT or now - w.korrT > 120 then
     w.korrT = now
-    w.korr = part("korrektur", MM_TEK.read, currentModelName())
+    w.korr = MM_TEK.read(currentModelName())
   end
-  part("step", step, w, now)
+  step(w, now)
   if now - w.lastInv >= 0.3 then w.lastInv = now; lcd.invalidate() end
 end
 
@@ -1267,29 +1221,17 @@ local function paint(w)
   colors()
   lcd.color(C.BG); lcd.drawFilledRectangle(0, 0, Wd, Hd)
   if not S then step(w, os.clock()) end
-  -- 1.7.2: Speicher je Abschnitt der ersten 3 Bilder ins Protokoll (am Sender sprang das erste Bild um 76 KB)
-  local ph = (w.nPaint or 0) < 3 and {w.memKB} or nil
-  w.nPaint = (w.nPaint or 0) + 1
-  if ph then ph[#ph + 1] = collectgarbage("count") end
   local s = S
   local hh = fh(FONT_S) + 6
   lcd.color(C.HEAD); lcd.drawFilledRectangle(0, 0, Wd, hh)
   txt(6, 3, "TEST", FONT_S, C.YE)
   txt(70, 3, string.format("KLAPPENTRIMM  %s  Lua %.0f KB", tostring(s.model or ""), w.memKB or 0), FONT_S, C.CY)
   local right = s.flying and string.format("Punkt %d / %d", s.lockI or s.near or 0, #s.P) or "AM BODEN"
-  if ph then ph[#ph + 1] = collectgarbage("count") end
   local hc = hCurve(w)
   if not hc then right = "KURVE H FEHLT" end
   txt(Wd - 6, 3, right, FONT_S, hc and C.DIM or C.YE, "r")
-  if ph then ph[#ph + 1] = collectgarbage("count") end
   -- 1.7.3: am Boden immer die Bodenansicht mit Knoepfen, auch ohne Fahrtwert (Logger aus, Test am Tisch)
   if s.flying then w.btns = nil; paintFlight(w, Wd, Hd, hh) else paintGround(w, Wd, Hd, hh) end
-  if ph then
-    ph[#ph + 1] = collectgarbage("count")
-    MEM.pin[#MEM.pin + 1] = string.format("Bild %d (%s): Start %.0f, Zustand %+.0f, Kopf %+.0f, Kurve %+.0f, Inhalt %+.0f KB",
-      w.nPaint, s.flying and "Flug" or "Boden", ph[1], ph[2] - ph[1], ph[3] - ph[2], ph[4] - ph[3], ph[5] - ph[4])
-    memFlush(os.clock())
-  end
 end
 
 -- ---------------------------------------------------------------- Konfiguration
@@ -1510,59 +1452,22 @@ local function srcWrite(source)
   storage.write("say", SRC.cfg.say or 1)
 end
 
--- 1.7.1 Speicher-Protokoll (Christoph 31.12.: "Lua has used too much RAM" 2 s nach dem Anzeigen). Schreibt
--- scripts/klappentrimm/speicher.txt: Lua-Speicher (KB) vor/nach jedem Aufruf, jede Sekunde und sofort bei einem
--- Sprung > 30 KB; die letzten Zeilen zeigen nach dem Abbruch, welcher Aufruf wie viel brauchte.
-local function memNote(tag, a, b)
-  local now = os.clock()
-  if b > MEM.peak then MEM.peak = b end
-  MEM.n[tag] = (MEM.n[tag] or 0) + 1
-  local jump = b - a > 30
-  if jump then memJump(tag, a, b) end
-  if jump or now - MEM.flushT >= 10 then
-    local rate = {}
-    for k, v in pairs(MEM.n) do rate[#rate + 1] = k .. "=" .. v end
-    MEM.lines[#MEM.lines + 1] = string.format("t=%.1f %s %.0f->%.0f KB%s (Aufrufe %s)", now, tag, a, b,
-      jump and " SPRUNG" or "", table.concat(rate, " "))
-    while #MEM.lines > 25 do table.remove(MEM.lines, 1) end
-    MEM.n = {}
-    memFlush(now)
-  end
-end
--- 1.7.12: nur create gibt etwas zurueck. Vorher kamen aus jedem wakeup zwei Werte (nil, nil), die Ethos liegen liess:
--- dieses Protokoll war damit selbst die Ursache des langsamen Anstiegs seit 1.7.1.
-local function memWrap(tag, f)
-  if tag == "create" then
-    return function(...)
-      local a = collectgarbage("count")
-      local r = f(...)
-      memNote(tag, a, collectgarbage("count"))
-      return r
-    end
-  end
-  return function(...)
-    local a = collectgarbage("count")
-    f(...)
-    memNote(tag, a, collectgarbage("count"))
-  end
-end
-
 local function init()
   -- Speicher: Lua-Muellabfuhr frueher starten (Vorgabe 200 % liess den Speicher bis aufs Doppelte wachsen, Ethos beendete Lua)
   if not pcall(collectgarbage, "incremental", 120, 200) then pcall(collectgarbage, "setpause", 120) end
   system.registerWidget({
     key = "kltrim1",
     name = "Klappentrimm",
-    create = memWrap("create", create),
-    paint = memWrap("paint", paint),
-    wakeup = memWrap("wakeup", wakeup),
-    configure = memWrap("konfig", configure),
+    create = create,
+    paint = paint,
+    wakeup = wakeup,
+    configure = configure,
     event = event,
     read = read,
     write = write,
   })
   if system.registerSource then
-    system.registerSource({key = "KTsoll", name = "Soll-Fahrt", init = srcInit, wakeup = memWrap("quelle", srcWakeup),
+    system.registerSource({key = "KTsoll", name = "Soll-Fahrt", init = srcInit, wakeup = srcWakeup,
       configure = srcConfigure, read = srcRead, write = srcWrite})
   end
 end

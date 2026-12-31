@@ -5,7 +5,7 @@
 -- registriert nur und laedt core.lua erst, wenn das Widget angelegt wird (oder eine Quelle es braucht).
 -- core.lua wird einmal zu core.luac uebersetzt (Kennung in core_ver.lua), so wie Ethos main.lua uebersetzt.
 -- Gemeinsamer Code in starter_lib.lua. Ausserdem: Einstellungen pro Modell zusaetzlich in einst_<Modell>.lua (zurueckholen, wenn sie leer sind),
--- Speicher-Protokoll in speicher_start.txt.
+-- Ladefehler in starter.txt.
 local DIR, BUILD, LIBV = "@@DIR@@", "@@BUILD@@", "@@LIBV@@"
 local ICON
 local function lib()

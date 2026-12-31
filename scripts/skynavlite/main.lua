@@ -1,12 +1,12 @@
 -- @widget  SkyNav Lite
--- @version 2.0.9
+-- @version 2.0.10
 -- STARTER, erzeugt von tools/starter.py -- nicht von Hand aendern. Der Code des Widgets steht in core.lua.
 -- Ethos laedt beim Start jedes main.lua, auch von Widgets, die auf keinem Bildschirm liegen. Dieser Starter
 -- registriert nur und laedt core.lua erst, wenn das Widget angelegt wird (oder eine Quelle es braucht).
 -- core.lua wird einmal zu core.luac uebersetzt (Kennung in core_ver.lua), so wie Ethos main.lua uebersetzt.
 -- Gemeinsamer Code in starter_lib.lua. Ausserdem: Einstellungen pro Modell zusaetzlich in einst_<Modell>.lua (zurueckholen, wenn sie leer sind),
--- Speicher-Protokoll in speicher_start.txt.
-local DIR, BUILD, LIBV = "skynavlite", "0cc8acb5f725s", "ce216ac6"
+-- Ladefehler in starter.txt.
+local DIR, BUILD, LIBV = "skynavlite", "ecc97a3189a2s", "8a83bd96"
 local ICON
 local function lib()
   local g = "MM_STARTER_LIB_" .. LIBV

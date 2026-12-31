@@ -11,8 +11,8 @@ local function open(p, mode)
   local ok, h = pcall(io.open, p, mode)
   if ok then return h end
 end
--- Ganze Datei lesen. Am Sender lieferte read bei core.ver nichts (Protokoll 31.12.), der Grund ist unklar.
--- Darum mehrere Formate, jedes mit frisch geoeffneter Datei; welches klappt, steht im Protokoll (readFmt).
+-- Ganze Datei lesen. Unter Ethos 1.6.8 geht read("*a") nicht, read(512) schon (am Sender geprueft 31.12.).
+-- Darum mehrere Formate, jedes mit frisch geoeffneter Datei; das erste, das klappt, wird gemerkt (readFmt).
 local function chunks(h, arg)
   local out = {}
   for _ = 1, 20000 do
@@ -76,40 +76,24 @@ local function base()
   return BASE or nil
 end
 
--- Speicher-Protokoll (alle Starter gemeinsam, eine Datei im Ordner des ersten Starters) --------------------
-local LOG = MM_STARTER.log or {}
-MM_STARTER.log = LOG
-local function kb() return collectgarbage("count") end
-local function live() collectgarbage("collect"); collectgarbage("collect"); return collectgarbage("count") end
 local function now() return os.clock() end
-local function log(s)
-  LOG[#LOG + 1] = string.format("%7.1f s  %s %s", now(), DIR, s)
-  if #LOG > 200 then table.remove(LOG, 1) end
-  if not MM_STARTER.logPath then
-    -- immer im Ordner klappentrimm, wenn es ihn gibt (sonst im Ordner dieses Widgets)
-    local kt = "/scripts/klappentrimm/"
-    local h = open(kt .. "main.lua", "r")
-    if h then pcall(h.close, h) else kt = base() end
-    if kt then
-      MM_STARTER.logPath = kt .. "speicher_start.txt"
-      -- Protokoll des letzten Laufs (z. B. mit Absturz) nicht ueberschreiben, sondern aufheben
-      local prev = kt .. "speicher_start_vorher.txt"
-      if os.remove then pcall(os.remove, prev) end
-      local okR, r = pcall(function() return os.rename(MM_STARTER.logPath, prev) end)
-      if not (okR and r) then
-        local old = readAll(MM_STARTER.logPath)
-        if old then writeAll(prev, old) end
-      end
-    end
-  end
-  if MM_STARTER.logPath then writeAll(MM_STARTER.logPath, table.concat(LOG, "\n") .. "\n") end
+local function kb() return collectgarbage("count") end
+local function clean() collectgarbage("collect"); collectgarbage("collect") end
+local function gcPause()
+  if not pcall(collectgarbage, "incremental", 120, 200) then pcall(collectgarbage, "setpause", 120) end
+end
+-- Kennung der Uebersetzung: Stand von core.lua + Ethos-Version (nach einem Ethos-Update neu uebersetzen)
+local function buildKey()
+  local ok, v = pcall(system.getVersion)
+  if not (ok and type(v) == "table") then return BUILD end
+  return BUILD .. " Ethos " .. tostring(v.version or (tostring(v.major) .. "." .. tostring(v.minor) .. "." .. tostring(v.revision)))
 end
 
 local function verOk()
   local p = path("core_ver.lua"); if not p then L.verWhy = "core_ver.lua fehlt"; return false end
   local v = readLua(p)
-  if v ~= BUILD then L.verWhy = "core_ver.lua passt nicht (" .. tostring(v) .. ")" end
-  return v == BUILD
+  if v ~= buildKey() then L.verWhy = "core_ver.lua passt nicht (" .. tostring(v) .. ")" end
+  return v == buildKey()
 end
 
 local function sim()
@@ -130,12 +114,11 @@ local function compile()
     local out = open(src .. "c", "wb") or open(src .. "c", "w")
     if out then
       local okW = pcall(out.write, out, bin); pcall(out.close, out)
-      if okW then writeLua((src:gsub("core%.lua$", "core_ver.lua")), BUILD) end
+      if okW then writeLua((src:gsub("core%.lua$", "core_ver.lua")), buildKey()) end
     end
   end
   bin = nil
-  collectgarbage("collect")
-  log("core.luac erzeugt")
+  clean()
 end
 
 -- Einstellungen sichern ----------------------------------------------------------------------------------
@@ -242,9 +225,8 @@ local function guardedRead(tag, fn, ...)
     local list, byKey = loadBackup(tag)
     if list then
       ST.play, ST.i, ST.byKey = list, 0, byKey
-      local ok2, e2 = pcall(fn, ...)
+      pcall(fn, ...)
       ST.play = nil
-      log(ok2 and ("Einstellungen aus Datei zurueckgeholt (" .. #list .. " Werte)") or ("Zurueckholen fehlgeschlagen: " .. tostring(e2)))
     end
   end
   return r
@@ -267,14 +249,10 @@ end
 -- Kern laden -----------------------------------------------------------------------------------------------
 local LIBS = {lcd = true, math = true, string = true, table = true, os = true, io = true, utf8 = true,
   model = true, form = true, coroutine = true, bit32 = true, debug = true}
--- Dateizugriffe der Kerne (Verdacht 31.12.: jedes io.open kostet am Sender viel Lua-Speicher, fehlende Dateien
--- werden von mehreren Widgets alle paar Sekunden unter mehreren Pfaden probiert). Der Stellvertreter merkt sich
--- fehlende Dateien 5 min lang (kein erneutes io.open) und haelt jedes Oeffnen fest, das mehr als 20 KB kostet.
+-- Dateizugriffe der Kerne: fehlende Dateien werden von mehreren Widgets alle paar Sekunden unter mehreren Pfaden
+-- probiert. Der Stellvertreter merkt sich fehlende Dateien 5 min lang (kein erneutes io.open).
 local MISS = MM_STARTER.ioMiss or {}
 MM_STARTER.ioMiss = MISS
-local function jump(what, a, b)
-  log(string.format("SPRUNG %s: %.0f -> %.0f KB (+%.0f)", what, a, b, b - a))
-end
 local function missing(key)
   local t = MISS[key]
   return t and now() >= t and now() - t < 300
@@ -283,10 +261,7 @@ local function ioOpen(p, mode)
   mode = mode or "r"
   local key, rd = tostring(p), mode:sub(1, 1) == "r"
   if rd and missing(key) then return nil, key .. ": fehlt" end
-  local a = kb()
   local ok, h, e = pcall(io.open, p, mode)
-  local b = kb()
-  if b - a > 20 then jump("io.open " .. key .. " (" .. mode .. (ok and h and ", ok" or ", fehlt") .. ")", a, b) end
   if ok and h then
     MISS[key] = nil
     if mode ~= "r" then return h end
@@ -294,9 +269,7 @@ local function ioOpen(p, mode)
     local f = {}
     function f:read(fmt, ...)
       if fmt == "*a" or fmt == "a" then
-        local t, why = readAll(p)
-        if not t and why and not MM_STARTER.readWhy then MM_STARTER.readWhy = why; log("Lesen geht nicht: " .. key .. " " .. why) end
-        return t or ""
+        return readAll(p) or ""
       end
       return h:read(fmt or "l", ...)
     end
@@ -311,11 +284,8 @@ end
 local function ioLoadfile(p, mode, env)
   local key = tostring(p)
   if missing(key) then return nil, key .. ": fehlt" end
-  local a = kb()
   local f, e
   if env ~= nil then f, e = loadfile(p, mode, env) else f, e = loadfile(p, mode) end
-  local b = kb()
-  if b - a > 20 then jump("loadfile " .. key .. (f and " (ok)" or " (fehlt)"), a, b) end
   if not f and tostring(e):find("open") then MISS[key] = now() end
   return f, e
 end
@@ -356,7 +326,7 @@ end
 local function loadCore()
   if L.core ~= nil then return L.core end
   L.core = false
-  local before = live()
+  clean()
   local ok, e = pcall(function()
     local why = {}
     if not verOk() then why[#why + 1] = tostring(L.verWhy)
@@ -368,6 +338,7 @@ local function loadCore()
         local okB, eB = tryLoad(bp, "b")
         if okB then L.mode = "luac"; return true end
         why[#why + 1] = "luac: " .. tostring(eB)
+        if base() then writeAll(base() .. "starter.txt", "core.luac laedt nicht, core.lua genommen: " .. tostring(eB) .. "\n") end
         L.w, L.s = {}, {}
       end
     end
@@ -376,22 +347,18 @@ local function loadCore()
     local okT, eT = tryLoad(p, "t")
     if not okT then error(tostring(eT) .. (#why > 0 and (" / " .. table.concat(why, "; ")) or "")) end
     L.mode = "lua"
-    if #why > 0 then log(table.concat(why, "; ")) end
     return true
   end)
-  local after = live()
+  clean()
   if not ok then
     L.err = tostring(e)
     if L.err:find("expected", 1, true) or L.err:find("near", 1, true) or L.err:find("unfinished", 1, true) then
       L.err = "core.lua ist beschaedigt, bitte neu kopieren. " .. L.err
     end
-    log(string.format("FEHLER beim Laden: %s (vor %.0f KB)", L.err, before))
     if base() then writeAll(base() .. "starter.txt", L.err .. "\n") end
     return false
   end
   L.core = true
-  L.loadT = now()
-  log(string.format("Kern geladen (%s): vor %.0f KB, nach %.0f KB, Kern %.0f KB", L.mode, before, after, after - before))
   return true
 end
 
@@ -428,31 +395,12 @@ local function rawW(name)
       local t = now()
       if not MM_STARTER.gcT or t - MM_STARTER.gcT > 10 or t < MM_STARTER.gcT then
         MM_STARTER.gcT = t
-        if not pcall(collectgarbage, "incremental", 120, 200) then pcall(collectgarbage, "setpause", 120) end
+        gcPause()
         local raw = kb()
         if raw > 1700 and raw > (MM_STARTER.lastLive or 0) * 1.1 then
-          local lv = live()
-          MM_STARTER.lastLive = lv
-          log(string.format("Aufraeumen bei roh %.0f KB -> lebend %.0f KB", raw, lv))
+          clean()
+          MM_STARTER.lastLive = kb()
         end
-      end
-    end
-    if name == "wakeup" and L.loadT then
-      -- Speicher nach 20 s und 60 s festhalten (lebend = nach vollem Aufraeumen)
-      -- dann jede Minute (zeigt, ob der Speicher ohne Bedienung steigt)
-      local t = now() - L.loadT
-      L.nextM = L.nextM or 20
-      if t > L.nextM then
-        L.nextM = L.nextM < 60 and 60 or L.nextM + 60
-        local raw = kb()
-        -- Eintraege zaehlen: Registry (Ethos legt dort Verweise ab), _G
-        local function count(t)
-          local n = 0
-          if type(t) == "table" then pcall(function() for _ in pairs(t) do n = n + 1 end end) end
-          return n
-        end
-        local reg = (debug and debug.getregistry) and count(debug.getregistry()) or -1
-        log(string.format("laufend %.0f s: roh %.0f KB, lebend %.0f KB, Registry %d, _G %d", t, raw, live(), reg, count(_G)))
       end
     end
     return f(w, ...)
@@ -504,15 +452,8 @@ local function I(key, name, idle)
 end
 
 local function boot()
-  if not pcall(collectgarbage, "incremental", 120, 200) then pcall(collectgarbage, "setpause", 120) end
-  local raw = kb()
-  log(string.format("Start: roh %.0f KB, lebend %.0f KB", raw, live()))
+  gcPause()
   pcall(compile)
-  if not MM_STARTER.readTested and base() then
-    MM_STARTER.readTested = true
-    local t, why = readAll(base() .. "main.lua")
-    log("Lesetest main.lua: " .. (t and ("Format " .. READERS[MM_STARTER.readFmt][1] .. ", " .. #t .. " Zeichen") or ("geht nicht, " .. tostring(why))))
-  end
 end
 return {L = L, W = W, S = S, I = I, boot = boot, load = loadCore}
 end
