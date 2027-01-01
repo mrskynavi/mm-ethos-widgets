@@ -1,5 +1,5 @@
 -- @widget  SkyNav Lite
--- @version 2.0.12
+-- @version 2.1.0
 -- SkyNav Lite: GPS-Triangle-Training fuer Ethos mit nur einem GPS-Sensor. Gleicher Umfang wie
 -- SkyNav Lite fuer Jeti (mm-suite jeti-apps/skynav-lite): Dreieck mit Position und kurzer Spur,
 -- Piep bei Start, Wende und Runde, Strafe mit Einflughoehe/-speed, Auswertung der Runden, IGC.
@@ -13,11 +13,12 @@
 --
 -- Sensoren: GPS, GPS-Hoehe und GPS-Geschwindigkeit, automatisch gesucht (S.Port-AppID, sonst Name),
 -- einzeln von Hand waehlbar. Ohne Geschwindigkeits-Sensor rechnet das Widget sie aus den Positionen.
--- Bedienung nur ueber Schalter (Tippen ins Widget oeffnet bei Ethos das Widget-Menue):
---   Seiten-Schalter: an = AUSWERTUNG, aus = FLUG. Blaettern in der Auswertung: optional Poti/Schieber
---   (ohne: die neuesten Runden). Scharf-Schalter wie beim SkyNavigator (1.9.1): Einschalten = neuer Flug;
---   laeuft ein Flug mit mindestens einer Runde, braucht es zwei Umschaltungen innert 3 s. Dazu Knopf in der
---   Konfiguration. Ohne Scharf-Schalter beginnt der Flug beim ersten Ueberfliegen der Startlinie.
+-- Bedienung ueber Schaltflaechen im Bild (2.1, Christoph 1.1.2027), keine Schalter in der Konfiguration:
+--   FLUG: AUSWERTUNG, NEUER FLUG. AUSWERTUNG: FLUG, Pfeile zum Blaettern (nur wenn noetig), NEUER FLUG.
+--   Laeuft ein Flug oder gibt es gewertete Runden, braucht NEUER FLUG ein zweites Tippen innert 4 s.
+--   Beruehrungen auf einer Schaltflaeche faengt das Widget bis zum Loslassen ab (system.killEvents, sonst oeffnet
+--   Ethos das Widget-Menue); daneben tippen oeffnet wie bisher das Widget-Menue mit der Konfiguration.
+--   Der Flug beginnt auch ohne Tippen beim ersten Ueberfliegen der Startlinie.
 -- Koordinaten wie im SkyNavigator: GPS-Position in Grad (Breite/Laenge erst als Fix, wenn beide neu sind),
 -- Aufgaben mit lat/lon in Grad und lat6/lon6 als ganze Millionstel (wie feld.lua des Systemtools).
 -- 2.0 (Zweig v2): gemeinsame Bausteine wie SkyNavigator 2.0 (nur das aktive Widget rechnet, Hoehe
@@ -25,9 +26,9 @@
 -- Varioton: SkyNav Lite macht keinen eigenen, der Varioton kommt von Ethos (Sonderfunktion Vario abspielen).
 -- Damit er nicht stockt, haelt das Widget die Last klein (Bild 1x pro s, wenige lcd-Aufrufe) und piept nur
 -- bei Start, Wende und Runde kurz.
--- Liest nur Telemetrie und Schalter, steuert nichts am Modell.
+-- Liest nur Telemetrie, steuert nichts am Modell.
 
-local VERSION = "2.0.12"
+local VERSION = "2.1.0"
 -- Gemeinsame Bausteine der 2.0-Widgets (wie SkyNavigator 2.0, Zweig v2): nur das aktive Widget rechnet,
 -- Hoehe absolut/relativ (GAlt), IGC-Datum und GPS-Zeit
 local MM = (function()
@@ -235,7 +236,7 @@ end
 -- <<< END shared/altitude.lua
   return {active = MM_ACTIVE, igctime = MM_IGCTIME, alt = MM_ALT}
 end)()
-local STORE_VER = 2
+local STORE_VER = 3      -- 3: ohne Schalter und Poti (2.1)
 local KMH = 3.6
 local M_PER_DEG = 111320
 local SECT = {{-67.5, 22.5}, {45, 135}, {157.5, 247.5}}   -- Sektoren im Aufgaben-System (u Richtung TP1, v Richtung TP2)
@@ -248,6 +249,7 @@ local APP_PATHS = {"/scripts/skynav/aufgaben.lua", "scripts/skynav/aufgaben.lua"
 local OWN_PATHS = {"/scripts/skynavlite/aufgaben.lua", "scripts/skynavlite/aufgaben.lua", "aufgaben.lua"}
 local IGC_DIRS = {"/scripts/skynav/fluege/", "/scripts/skynavlite/fluege/", "/scripts/skynavlite/", ""}
 local TRAIL_N = 30
+local ASK_S = 4                                          -- so lange gilt die Rueckfrage bei NEUER FLUG
 
 ----------------------------------------------------------------- Hilfen
 local function validSource(s)
@@ -717,43 +719,14 @@ local function wakeup(w)
   local now = os.clock()
   -- Sensoren: fehlt einer, alle 5 s neu suchen
   if now - w.findT > 5 and w.F.state ~= "FLUG" and MM.active.isVisible() and not (w.src.gps and w.src.alt and w.src.spd) then w.findT = now; resolve(w, true) end
-  -- Scharf-Schalter: Umschalten auf an = neuer Flug
-  if validSource(w.armSw) then
-    local on = (readNumber(w.armSw) or 0) > 0
-    if w.armPrev ~= nil and on ~= w.armPrev then
-      local F = w.F
-      if F.state == "FLUG" and #F.laps > 0 then
-        -- laufender Flug mit Runden: zwei Umschaltungen innert 3 s (ein-aus oder aus-ein)
-        if w.armT and now - w.armT < 3 then w.armT = nil; igcClose(w); newFlight(w); w.armedBy = true; w.note = "Neuer Flug: bereit"
-        else w.armT = now; w.note = "Nochmal umschalten = neuer Flug" end
-        w.noteT = now
-      elseif on then
-        igcClose(w); newFlight(w); w.armedBy = true; w.note, w.noteT = "Neuer Flug: bereit", now
-      end
-    end
-    w.armPrev = on
-  end
+  if w.ask and now - w.ask > ASK_S then w.ask = nil; w.dirty = true end
   if w.note and now - (w.noteT or 0) > 3 then w.note = nil; w.dirty = true end
   -- Grundsatz der 2.0-Widgets: nur das sichtbare Widget rechnet; im Hintergrund nur ein laufender Flug
-  -- (Wertung, Pieps, IGC) oder ein mit dem Scharf-Schalter bereit gemachter
+  -- (Wertung, Pieps, IGC) oder ein mit NEUER FLUG bereit gemachter
   local F0 = w.F
   if not MM.active.shouldCompute(F0.state == "FLUG" or w.igc ~= nil or w.armedBy == true) then return end
   if now - w.clockT > 5 then w.clockT = now; updateClock(w, now) end
 
-  -- Blaettern in der Auswertung (optional): Poti/Schieber ganz links = erste Runde, ganz rechts = neueste
-  if validSource(w.scrollSrc) then
-    local v = readNumber(w.scrollSrc)
-    if v then
-      local k = (math.max(-1024, math.min(1024, v)) + 1024) / 2048
-      local s = math.floor(k * (w.evalMax or 0) + 0.5)
-      if s ~= w.evalScroll then w.evalScroll = s; w.dirty = true end
-    end
-  end
-  -- Seiten-Schalter: an = Auswertung
-  if validSource(w.pageSw) then
-    local on = (readNumber(w.pageSw) or 0) > 0
-    if on ~= w.pagePrev then w.page = on and 2 or 1; w.pagePrev = on; w.evalScroll = nil; w.dirty = true end
-  end
   local alt = readNumber(w.src.alt)
   if alt and not w.altSt.gAlt0 then heights(w, alt) end   -- Bodenhoehe am Boden erfassen (shared/altitude.lua)
   w.alt = alt
@@ -800,6 +773,7 @@ local function colors()
   C.dim, C.white, C.tri = rgb(150, 158, 168), rgb(255, 255, 255), rgb(175, 182, 190)
   C.green, C.sect, C.red = rgb(40, 200, 90), rgb(30, 90, 50), rgb(235, 60, 50)
   C.blue, C.yellow = rgb(60, 160, 255), rgb(235, 200, 0)
+  C.btn, C.btnB = rgb(62, 72, 86), rgb(25, 95, 180)
 end
 local function fl(v) return math.floor(v + 0.5) end
 local function col(c) if c ~= D.c then D.c = c; lcd.color(c) end end
@@ -920,6 +894,34 @@ local function drawMap(w, mw, H)
   txt(4, 2, T.cls .. " " .. math.floor(T.dist) .. (T.platz and "  Platz" or ""), fXS, C.dim)
 end
 
+-- Schaltflaechen: gezeichnet und gleichzeitig fuer event() gemerkt (w.btns, pro Bild neu)
+local function barH(H) return math.max(30, math.min(60, fl(H * 0.14))) end
+
+local function button(w, id, x, y, bw, bh, labels, bg, fg)
+  x, y, bw = fl(x), fl(y), fl(bw)
+  col(bg); lcd.drawFilledRectangle(x, y, bw, bh)
+  w.btns[#w.btns + 1] = {id = id, x = x, y = y, w = bw, h = bh}
+  if id == "up" or id == "down" then
+    local mx, my, k = x + bw // 2, y + bh // 2, id == "up" and -1 or 1
+    col(fg); lcd.drawFilledTriangle(mx - 9, my - 5 * k, mx + 9, my - 5 * k, mx, my + 7 * k)
+    return
+  end
+  -- erste Beschriftung, die passt; sonst die kuerzeste in kleiner Schrift
+  local f, s = FONT_XS or FONT_S, labels[#labels]
+  font(FONT_S)
+  for _, l in ipairs(labels) do
+    if lcd.getTextSize(l) <= bw - 8 then f, s = FONT_S, l; break end
+  end
+  txt(x + bw / 2, y + (bh - th(f)) / 2, s, f, fg, "c")
+end
+
+local function newButton(w, x, y, bw, bh)
+  if w.ask then button(w, "new", x, y, bw, bh, {"NOCHMAL TIPPEN", "NOCHMAL", "2x"}, C.yellow, C.bg)
+  else button(w, "new", x, y, bw, bh, {"NEUER FLUG", "NEU"}, C.btn, C.white) end
+end
+
+local function askNote(w) return w.ask and "Wertung löschen?" or w.note end
+
 local function cell(x, y, label, val, c, fv)
   local fXS = FONT_XS or FONT_S
   txt(x, y + 2, label, fXS, C.dim)
@@ -948,8 +950,14 @@ local function drawFlight(w, W, H)
   end
   local x0, rx = mw + 8, W - 4
   local cw = (W - x0) / 2
-  local r1 = math.floor(H * 0.34)
-  local rh = math.floor((H - r1) * 0.42)
+  -- unten in der Werte-Spalte die Schaltflaechen, darueber (bis B) die Werte
+  local bh = barH(H)
+  local B = H - bh - 4
+  local bw = (W - 4 - (x0 - 4) - 6) / 2
+  button(w, "page", x0 - 4, B, bw, bh, {"AUSWERTUNG", "RUNDEN", "AUSW."}, C.btnB, C.white)
+  newButton(w, x0 - 4 + bw + 6, B, bw, bh)
+  local r1 = math.floor(B * 0.34)
+  local rh = math.floor((B - r1) * 0.42)
   -- Werte so gross, wie die Zelle erlaubt (Beschriftung + Wert)
   local fVal = fBig
   if th(fXS) + th(fHuge) + 4 <= rh and (W - x0) / 2 > 125 then fVal = fHuge end
@@ -969,7 +977,7 @@ local function drawFlight(w, W, H)
     txt(rx, 2, F.state == "ENDE" and "ENDE" or "BEREIT", fXS, C.blue, "r")
     txt(rx, 2 + th(fXS) + th(fBig), F.state == "ENDE" and "Zeit um" or "Start frei", fMid, C.white, "r")
   end
-  local fy = H - th(FONT_S) - 2
+  local fy = B - th(FONT_S) - 2
   col(C.grid)
   lcd.drawLine(x0 - 4, r1, W, r1); lcd.drawLine(x0 - 4, r1 + rh, W, r1 + rh); lcd.drawLine(fl(x0 + cw - 4), r1 + 2, fl(x0 + cw - 4), fy - 2)
   local h = agl(w, w.alt)
@@ -984,11 +992,12 @@ local function drawFlight(w, W, H)
     local eh, ev = F.entry.h, F.entry.v
     local y = r1 + rh + 4 + th(fXS)
     txt(rx, y, eh and string.format("%d m", fl(eh)) or "-- m", FONT_S, (eh and eh > T.maxH) and C.red or C.dim, "r")
-    txt(rx, y + th(FONT_S), ev and string.format("%d km/h", fl(ev)) or "-- km/h", FONT_S, (ev and ev > T.maxV) and C.red or C.dim, "r")
+    if y + 2 * th(FONT_S) <= fy + 2 then txt(rx, y + th(FONT_S), ev and string.format("%d km/h", fl(ev)) or "-- km/h", FONT_S, (ev and ev > T.maxV) and C.red or C.dim, "r") end
   end
   local l = F.laps[#F.laps]
-  if w.note then
-    txt(x0, fy, w.note, FONT_S, C.yellow)
+  local note = askNote(w)
+  if note then
+    txt(x0, fy, note, FONT_S, C.yellow)
   elseif l then
     txt(x0, fy, string.format("R%d  %s  %.1f %%", #F.laps, mmss(l.t), l.idx), FONT_S, C.dim)
   elseif w.igcErr then
@@ -1025,13 +1034,14 @@ local function drawEval(w, W, H)
   y = y + th(fXS) + 2
   local rh = th(fMid) + 4
   local footH = th(FONT_S) + 10
-  local rows = math.max(1, math.floor((H - y - footH) / rh))
+  local bh = barH(H)
+  local B = H - bh - 4                                      -- Schaltflaechen unten, Runden darueber
+  local rows = math.max(1, math.floor((B - y - footH) / rh))
   local best
   for i, l in ipairs(F.laps) do if not best or l.t < F.laps[best].t then best = i end end
   local maxS = math.max(0, n + (F.state == "FLUG" and 1 or 0) - rows)
-  w.evalMax = maxS
-  w.evalScroll = math.max(0, math.min(w.evalScroll or maxS, maxS))
-  local s = w.evalScroll
+  w.evalMax, w.evalRows = maxS, rows
+  local s = math.max(0, math.min(w.evalScroll or maxS, maxS))   -- nil = immer die neuesten Runden
   for i = 1 + s, math.min(n, s + rows) do
     local l = F.laps[i]
     if (i - s) % 2 == 1 then col(C.map); lcd.drawFilledRectangle(0, y, W, rh) end
@@ -1046,32 +1056,92 @@ local function drawEval(w, W, H)
     txt(cx[1], y + 2, tostring(n + 1), fMid, C.dim)
     txt(cx[2], y + 2, mmss(os.clock() - F.lapStart) .. " läuft", fMid, C.dim)
   end
-  -- Fusszeile: schnellste Runde, rechts mehr Runden oben/unten
-  local by = H - footH
-  if w.note then
-    txt(6, by + 5, w.note, FONT_S, C.yellow)
+  -- Fusszeile: schnellste Runde
+  local by = B - footH
+  local note = askNote(w)
+  if note then
+    txt(6, by + 5, note, FONT_S, C.yellow)
   elseif best then
     txt(6, by + 5, string.format("Schnellste Runde %d:  %s · %.1f %%", best, mmss(F.laps[best].t), F.laps[best].idx), FONT_S, C.blue)
   end
-  if s > 0 or s < maxS then
-    txt(W - 6, by + 5, (s > 0 and "+ oben " or "") .. (s < maxS and "+ unten" or ""), FONT_S, C.dim, "r")
+  -- Schaltflaechen: FLUG, Blaettern (nur wenn nicht alle Runden Platz haben), NEUER FLUG
+  local bw = math.min(190, (W - 8 - 18) * 0.3)
+  button(w, "page", 4, B, bw, bh, {"FLUG"}, C.btnB, C.white)
+  newButton(w, W - 4 - bw, B, bw, bh)
+  if maxS > 0 then
+    local aw = (W - 8 - 2 * bw - 18) / 2
+    button(w, "up", 4 + bw + 6, B, aw, bh, nil, C.btn, s > 0 and C.white or C.grid)
+    button(w, "down", 4 + bw + 12 + aw, B, aw, bh, nil, C.btn, s < maxS and C.white or C.grid)
   end
 end
 
 local function paint(w)
   D.c, D.f = nil, nil                       -- Zustand von Ethos zwischen den Bildern unbekannt
   colors()
+  w.btns = {}
   local W, H = lcd.getWindowSize()
   col(C.bg); lcd.drawFilledRectangle(0, 0, W, H)
   if not w.task then
     local _, fBig = fonts(H)
     txt(10, 8, "SkyNav Lite: keine Aufgabe", fBig, C.white)
     local y = 14 + th(fBig)
-    txt(10, y, "Widget lange drücken, Konfigurieren:", FONT_STD, C.dim)
+    txt(10, y, "Widget antippen, Konfigurieren:", FONT_STD, C.dim)
     txt(10, y + th(FONT_STD), "Neue Aufgabe auf dem Platz anlegen", FONT_STD, C.dim)
     return
   end
   if w.page == 2 then drawEval(w, W, H) else drawFlight(w, W, H) end
+end
+
+----------------------------------------------------------------- Beruehrungen
+local function press(w, id)
+  local now, F = os.clock(), w.F
+  if id == "new" then
+    if (F.state == "FLUG" or #F.laps > 0) and not (w.ask and now - w.ask <= ASK_S) then
+      w.ask = now                                        -- Rueckfrage: erst das zweite Tippen loescht den Flug
+    else
+      w.ask = nil
+      igcClose(w); newFlight(w)
+      w.armedBy = true
+      w.note, w.noteT = "Neuer Flug: bereit", now
+    end
+  else
+    w.ask = nil
+    if id == "page" then
+      w.page = w.page == 2 and 1 or 2
+      w.evalScroll = nil
+    else
+      local m = w.evalMax or 0
+      local s = (w.evalScroll or m) + math.max(1, (w.evalRows or 1) - 1) * (id == "up" and -1 or 1)
+      if s >= m then w.evalScroll = nil else w.evalScroll = math.max(0, s) end
+    end
+  end
+  haptic(30)
+  w.dirty, w.lastInv = false, now
+  lcd.invalidate()
+end
+
+-- Wie Klappentrimm 1.7 (am Sender bestaetigt): beginnt die Beruehrung auf einer Schaltflaeche, gehoert sie bis und
+-- mit Loslassen dem Widget, sonst oeffnet Ethos das Menue. Beruehrungen daneben gehen an Ethos.
+local function event(w, category, value, x, y)
+  local TOUCH = rawget(_G, "EVT_TOUCH")
+  if TOUCH == nil or category ~= TOUCH then return false end
+  local function kill() if system.killEvents then pcall(system.killEvents, value) end end
+  if value == rawget(_G, "TOUCH_START") then
+    w.tOwn = false
+    for _, b in ipairs(w.btns or {}) do
+      if x and y and x >= b.x and x <= b.x + b.w and y >= b.y and y <= b.y + b.h then
+        w.tOwn = true
+        press(w, b.id)
+        kill()
+        return true
+      end
+    end
+    return false
+  end
+  if not w.tOwn then return false end
+  if value == rawget(_G, "TOUCH_END") then w.tOwn = false end
+  kill()
+  return true
 end
 
 
@@ -1152,12 +1222,6 @@ local function configure(w)
   l = line("Höhe für Strafe")
   form.addChoiceField(l, nil, {{"Automatisch", 1}, {"GPS minus Platzhöhe", 2}, {"GPS-Höhe relativ (ab Einschalten)", 3}},
     function() return w.altMode end, function(v) w.altMode = v end)
-  l = line("Scharf-Schalter (an = neuer Flug)")
-  form.addSwitchField(l, nil, function() return w.armSw end, function(v) w.armSw = v; w.armPrev = nil end)
-  l = line("Seiten-Schalter (an = Auswertung)")
-  form.addSwitchField(l, nil, function() return w.pageSw end, function(v) w.pageSw = v; w.pagePrev = nil end)
-  l = line("Auswertung blättern (Poti/Schieber, optional)")
-  form.addSourceField(l, nil, function() return w.scrollSrc end, function(v) w.scrollSrc = v end)
   -- Aufgabe auf dem Platz
   l = line("NEUE AUFGABE AUF DEM PLATZ")
   local c = CLS[w.pCls] or CLS[2]
@@ -1199,11 +1263,11 @@ end
 local KEYS = {"gps", "alt", "spd"}
 local function read(w)
   w.findT = -100
-  if storage.read("ver") ~= STORE_VER then return end
+  local ver = storage.read("ver")
+  if ver ~= STORE_VER and ver ~= 2 then return end
   for _, k in ipairs(KEYS) do w.man[k] = validSource(storage.read(k)) end
-  w.armSw = validSource(storage.read("armSw"))
-  w.pageSw = validSource(storage.read("pageSw"))
-  w.scrollSrc = validSource(storage.read("scrollSrc"))
+  -- Einstellungen von 2.0: Schalter und Poti in der alten Reihenfolge ueberlesen
+  if ver == 2 then for _, k in ipairs({"armSw", "pageSw", "scrollSrc"}) do storage.read(k) end end
   local v = storage.read("altMode")
   w.altMode = (v == 2 or v == 3) and v or 1
   resolve(w, true)
@@ -1212,15 +1276,12 @@ end
 local function write(w)
   storage.write("ver", STORE_VER)
   for _, k in ipairs(KEYS) do storage.write(k, w.man[k]) end
-  storage.write("armSw", w.armSw)
-  storage.write("pageSw", w.pageSw)
-  storage.write("scrollSrc", w.scrollSrc)
   storage.write("altMode", w.altMode or 1)
   storage.write("pad", 0)          -- Platzhalter: am Sender ging schon der zuletzt geschriebene Wert verloren
 end
 
 local function init()
-  system.registerWidget({key = "snlite", name = "SkyNav Lite", create = create, paint = paint, wakeup = wakeup,
+  system.registerWidget({key = "snlite", name = "SkyNav Lite", create = create, paint = paint, wakeup = wakeup, event = event,
     configure = configure, read = read, write = write})
 end
 
